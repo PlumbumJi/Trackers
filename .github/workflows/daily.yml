@@ -139,11 +139,37 @@ jobs:
         : \"\U0001F697\", \"short_eng\": \"EV\",\n        \"news_ticker\": \"TSLA\", \"proxy_ticker\": \"DRIV\",\n       \
         \ \"fund_id\": \"5132709\", \"il_name_eng\": \"IBI Global Electric Vehicles\",\n        \"tickers\": [\"TSLA\", \"\
         RIVN\", \"LI\", \"NIO\", \"XPEV\", \"LCID\", \"BYDDY\"],\n    },\n}\nEOF\n\ncat << 'EOF' > modules/market.py\nimport\
-        \ asyncio\nimport json\nimport math\nimport re\nfrom datetime import datetime, timedelta, timezone\nfrom html.parser\
-        \ import HTMLParser\nfrom typing import Any, Optional\nfrom zoneinfo import ZoneInfo\n\nimport aiohttp\nfrom playwright.async_api\
-        \ import async_playwright\n\nfrom modules.config import HEADERS, HTTP_TIMEOUT\n\nRETURN_KEYS = (\"daily\", \"mtd\"\
-        , \"ytd\")\nEMPTY_RETURNS = {key: None for key in RETURN_KEYS}\nIL_CONCURRENCY = 3\nIL_REQUEST_TIMEOUT = 25\n\n\n\
-        class _Node:\n    def __init__(self, tag=\"root\", attrs=()):\n        self.tag, self.attrs, self.children = tag,\
+        \ asyncio\nimport json\nimport math\nimport re\nfrom datetime import date, datetime, timedelta, timezone\nfrom html.parser\
+        \ import HTMLParser\nfrom typing import Any, Optional\nfrom zoneinfo import ZoneInfo\n\nimport aiohttp\nfrom exchange_calendars\
+        \ import get_calendar\nfrom playwright.async_api import async_playwright\n\nfrom modules.config import HEADERS, HTTP_TIMEOUT\n\
+        \nRETURN_KEYS = (\"daily\", \"mtd\", \"ytd\")\nEMPTY_RETURNS = {key: None for key in RETURN_KEYS}\nIL_CONCURRENCY\
+        \ = 3\nIL_REQUEST_TIMEOUT = 25\n\n# This is a freshness rule, NOT a prediction of when a fund must publish NAV.\n\
+        # A dated NAV is never presented as a current daily return after more than one\n# *completed* XTAE trading session\
+        \ has passed without a newer observation.\nNAV_MAX_MISSED_SESSIONS = 1\n\n\ndef israeli_nav_sessions_behind(nav_date,\
+        \ asof=None) -> Optional[int]:\n    \"\"\"Completed Israeli exchange sessions strictly AFTER a dated NAV.\n\n    ``asof=date``\
+        \ means before that day's closing session; a timezone-aware\n    ``datetime`` includes the current session only once\
+        \ the exchange closes.\n    On unavailable/misconfigured calendars fail closed instead of using 7 days.\n    \"\"\"\
+        \n    try:\n        if isinstance(nav_date, datetime):\n            nav_date = nav_date.date()\n        elif not isinstance(nav_date,\
+        \ date):\n            nav_date = date.fromisoformat(str(nav_date))\n        if asof is None:\n            asof = datetime.now(ZoneInfo(\"\
+        Asia/Jerusalem\"))\n        now_il = None\n        if isinstance(asof, datetime):\n            now_il = (asof.replace(tzinfo=ZoneInfo(\"\
+        Asia/Jerusalem\"))\n                      if asof.tzinfo is None else asof.astimezone(ZoneInfo(\"Asia/Jerusalem\"\
+        )))\n            today = now_il.date()\n        elif isinstance(asof, date):\n            today = asof\n        else:\n\
+        \            return None\n        if nav_date > today:\n            return None\n\n        calendar = get_calendar(\"\
+        XTAE\")\n        # The TASE changed from Sun-Thu to Mon-Fri in January 2026. An\n        # outdated calendar version\
+        \ must not label an old NAV as fresh.\n        if today >= date(2026, 1, 5) and (\n            not calendar.is_session(\"\
+        2026-12-04\")\n            or calendar.is_session(\"2026-12-06\")\n        ):\n            print(\"::warning::XTAE\
+        \ calendar missing the 2026 Friday transition\")\n            return None\n\n        last_completed = today - timedelta(days=1)\n\
+        \        if now_il is not None and calendar.is_session(today):\n            if now_il.astimezone(timezone.utc) >=\
+        \ calendar.session_close(today).to_pydatetime():\n                last_completed = today\n            elif nav_date\
+        \ == today:\n                return None  # No completed same-day closing NAV yet.\n        if last_completed < nav_date:\n\
+        \            return 0\n        start = nav_date + timedelta(days=1)\n        if start > last_completed:\n        \
+        \    return 0\n        sessions = calendar.sessions_in_range(start.isoformat(), last_completed.isoformat())\n    \
+        \    # The 2026 election-day closure was announced after some calendar\n        # releases: TASE's official 2026 holiday\
+        \ list is authoritative.\n        return sum(session.date() != date(2026, 10, 27) for session in sessions)\n    except\
+        \ (ValueError, KeyError, TypeError, OverflowError) as error:\n        print(f\"::warning::Israeli NAV freshness calendar\
+        \ unavailable: {type(error).__name__}\")\n        return None\n\n\ndef israeli_nav_is_fresh(nav_date, asof=None) ->\
+        \ bool:\n    behind = israeli_nav_sessions_behind(nav_date, asof)\n    return behind is not None and behind <= NAV_MAX_MISSED_SESSIONS\n\
+        \n\nclass _Node:\n    def __init__(self, tag=\"root\", attrs=()):\n        self.tag, self.attrs, self.children = tag,\
         \ dict(attrs), []\n\n    def walk(self, tag=None):\n        if tag is None or self.tag == tag:\n            yield\
         \ self\n        for child in self.children:\n            if isinstance(child, _Node):\n                yield from\
         \ child.walk(tag)\n\n    def text(self):\n        if self.tag in {\"script\", \"style\", \"noscript\"}:\n        \
@@ -357,10 +383,10 @@ jobs:
         ).date()\n            value = float(row[\"price\"])\n        except (ValueError, KeyError, TypeError):\n         \
         \   return dict(EMPTY_RETURNS)\n        if (day > reference or value <= 0 or not math.isfinite(value)\n          \
         \      or (day in points and not math.isclose(points[day], value, abs_tol=1e-6))):\n            return dict(EMPTY_RETURNS)\n\
-        \        points[day] = value\n    ordered = sorted(points.items())\n    if len(ordered) < 2 or not 0 <= (reference\
-        \ - ordered[-1][0]).days <= 7:\n        return dict(EMPTY_RETURNS)\n    (last_day, nav), (prev_day, previous) = ordered[-1],\
-        \ ordered[-2]\n    results = dict(EMPTY_RETURNS)\n    if 0 < (last_day - prev_day).days <= 7:\n        results[\"\
-        daily\"] = round((nav / previous - 1) * 100, 2)\n    month_start = last_day.replace(day=1)\n    year_start = last_day.replace(month=1,\
+        \        points[day] = value\n    ordered = sorted(points.items())\n    if len(ordered) < 2 or not israeli_nav_is_fresh(ordered[-1][0],\
+        \ today):\n        return dict(EMPTY_RETURNS)\n    (last_day, nav), (prev_day, previous) = ordered[-1], ordered[-2]\n\
+        \    results = dict(EMPTY_RETURNS)\n    if 0 < (last_day - prev_day).days <= 7:\n        results[\"daily\"] = round((nav\
+        \ / previous - 1) * 100, 2)\n    month_start = last_day.replace(day=1)\n    year_start = last_day.replace(month=1,\
         \ day=1)\n    # The boundary must be represented by the previous month's/year's last NAV,\n    # never by the first\
         \ quote inside the interval.\n    for key, boundary in ((\"mtd\", month_start), (\"ytd\", year_start)):\n        bases\
         \ = [(d, p) for d, p in ordered if d < boundary]\n        if bases and 0 <= (boundary - bases[-1][0]).days <= 7:\n\
@@ -372,8 +398,8 @@ jobs:
         fund_id\"]): sector for sector, config in sectors_config.items()\n        if config.get(\"fund_id\")\n    }\n    fund_ids\
         \ = sorted(fund_to_sector)\n    by_fund_id = {}\n    timeout = aiohttp.ClientTimeout(total=IL_REQUEST_TIMEOUT)\n \
         \   connector = aiohttp.TCPConnector(limit=IL_CONCURRENCY, limit_per_host=IL_CONCURRENCY, ttl_dns_cache=300)\n   \
-        \ limiter, denied = asyncio.Semaphore(IL_CONCURRENCY), asyncio.Event()\n    today = datetime.now(ZoneInfo(\"Asia/Jerusalem\"\
-        )).date()\n    from modules.fund_sources import verified_sector_nav\n    async with aiohttp.ClientSession(timeout=timeout,\
+        \ limiter, denied = asyncio.Semaphore(IL_CONCURRENCY), asyncio.Event()\n    now_il = datetime.now(ZoneInfo(\"Asia/Jerusalem\"\
+        ))\n    today = now_il.date()\n    from modules.fund_sources import verified_sector_nav\n    async with aiohttp.ClientSession(timeout=timeout,\
         \ connector=connector) as session:\n        responses = await asyncio.gather(*[\n            fetch_bizportal_page(session,\
         \ fid, limiter, denied) for fid in fund_ids\n        ])\n        by_fund_id = dict(responses)\n        histories =\
         \ await asyncio.gather(*[\n            fetch_bizportal_price_history(session, fid, limiter, denied)\n            for\
@@ -413,15 +439,15 @@ jobs:
         \  # Unexpected programming errors remain visible.\n                if row and row.get(\"fund_id\") == fid and row.get(\"\
         nav_currency\") == \"ILS_AGOROT\":\n                    by_fund_id[fid] = row  # one coherent source per fund/date\n\
         \    results = {}\n    for fid, sector in fund_to_sector.items():\n        row = by_fund_id.get(fid) or {}\n     \
-        \   result = normalize_returns(row)\n        if result.get(\"update_date\"):\n            try:\n                age\
-        \ = (today - datetime.fromisoformat(result[\"update_date\"]).date()).days\n                if not 0 <= age <= 7:\n\
-        \                    result = dict(EMPTY_RETURNS)\n            except (ValueError, TypeError):\n                result\
-        \ = dict(EMPTY_RETURNS)\n        else:\n            result = dict(EMPTY_RETURNS)\n        results[sector] = result\n\
-        \        missing = [key for key in RETURN_KEYS if result.get(key) is None]\n        if missing:\n            print(f\"\
-        ⚠️ IL {sector} ({fid}): unavailable={missing}\")\n    daily = sum(row.get(\"daily\") is not None for row in results.values())\n\
-        \    complete = sum(all(row.get(key) is not None for key in RETURN_KEYS)\n                   for row in results.values())\n\
-        \    print(f\"\U0001F4CA Israeli funds: daily={daily}/{len(fund_ids)}, complete={complete}/{len(fund_ids)}\")\n  \
-        \  return results\n\n\n\nasync def fetch_ticker_history(session: aiohttp.ClientSession, ticker: str) -> list[dict]:\n\
+        \   result = normalize_returns(row)\n        nav_date = result.get(\"update_date\")\n        if not nav_date or not\
+        \ israeli_nav_is_fresh(nav_date, now_il):\n            if nav_date:\n                lag = israeli_nav_sessions_behind(nav_date,\
+        \ now_il)\n                print(f\"::warning::IL {sector} ({fid}): NAV {nav_date} \"\n                      f\"stale/unverifiable;\
+        \ completed XTAE sessions since NAV={lag}\")\n            result = dict(EMPTY_RETURNS)\n        results[sector] =\
+        \ result\n        missing = [key for key in RETURN_KEYS if result.get(key) is None]\n        if missing:\n       \
+        \     print(f\"⚠️ IL {sector} ({fid}): unavailable={missing}\")\n    daily = sum(row.get(\"daily\") is not None for\
+        \ row in results.values())\n    complete = sum(all(row.get(key) is not None for key in RETURN_KEYS)\n            \
+        \       for row in results.values())\n    print(f\"\U0001F4CA Israeli funds: daily={daily}/{len(fund_ids)}, complete={complete}/{len(fund_ids)}\"\
+        )\n    return results\n\n\n\nasync def fetch_ticker_history(session: aiohttp.ClientSession, ticker: str) -> list[dict]:\n\
         \    \"\"\"Completed, split-consistent, dated daily closes; HTTP 200 may be empty.\"\"\"\n    api_ticker = f\"^{ticker}\"\
         \ if ticker == \"OVX\" else ticker\n    url = f\"https://query1.finance.yahoo.com/v8/finance/chart/{api_ticker}?range=15mo&interval=1d&events=splits\"\
         \n    try:\n        async with session.get(url, headers=HEADERS) as response:\n            if response.status != 200:\n\
@@ -3145,16 +3171,17 @@ jobs:
         \ פדיון'))\n        if not day or day > today.isoformat() or price is None or price <= 0:\n            continue\n\
         \        if day in points and points[day] != price:\n            return []\n        points[day] = price\n    return\
         \ [{'date': d, 'price': p} for d, p in sorted(points.items())]\n\n\n\nasync def verified_sector_nav(session, fid,\
-        \ today, maya_gate, funder_gate,\n                              maya_blocked, funder_blocked):\n    \"\"\"Isolated\
-        \ optional NAV fallback. Never infer NAV from ETF/sector prices.\"\"\"\n    from modules.market import returns_from_nav_history\n\
-        \    fid = fund_id(fid)\n    if not fid:\n        return {}\n    # The MAYA endpoint and CSV schema are already used\
-        \ by Fund Discovery.\n    # Availability is not guaranteed; only a typed, fund-ID-matched CSV is accepted.\n    history\
-        \ = []\n    if not maya_blocked.is_set():\n        seen_dates = set()\n        for page in range(1, 15):\n       \
-        \     if maya_blocked.is_set():\n                break\n            request = {\n                'period': 4,\n  \
-        \              'fromDate': (today - timedelta(days=400)).isoformat() + 'T00:00:00.000Z',\n                'toDate':\
-        \ today.isoformat() + 'T23:59:59.000Z',\n                'pageSize': 30, 'pageNumber': page,\n            }\n    \
-        \        try:\n                async with maya_gate:\n                    if maya_blocked.is_set():\n            \
-        \            break\n                    async with session.post(\n                        f'{MAYA}/mutual/{fid}/history/file',\
+        \ today, maya_gate, funder_gate,\n                              maya_blocked, funder_blocked, *,\n               \
+        \               history_days=400, max_history_pages=14, observed=None):\n    \"\"\"Isolated optional NAV fallback.\
+        \ Never infer NAV from ETF/sector prices.\"\"\"\n    from modules.market import returns_from_nav_history\n    fid\
+        \ = fund_id(fid)\n    if not fid:\n        return {}\n    # The MAYA endpoint and CSV schema are already used by Fund\
+        \ Discovery.\n    # Availability is not guaranteed; only a typed, fund-ID-matched CSV is accepted.\n    history =\
+        \ []\n    if not maya_blocked.is_set():\n        seen_dates = set()\n        for page in range(1, max(1, min(max_history_pages,\
+        \ 14)) + 1):\n            if maya_blocked.is_set():\n                break\n            request = {\n            \
+        \    'period': 4,\n                'fromDate': (today - timedelta(days=history_days)).isoformat() + 'T00:00:00.000Z',\n\
+        \                'toDate': today.isoformat() + 'T23:59:59.000Z',\n                'pageSize': 30, 'pageNumber': page,\n\
+        \            }\n            try:\n                async with maya_gate:\n                    if maya_blocked.is_set():\n\
+        \                        break\n                    async with session.post(\n                        f'{MAYA}/mutual/{fid}/history/file',\
         \ json=request,\n                        headers={'Accept-Language': 'he-IL',\n                                 'Origin':\
         \ 'https://maya.tase.co.il',\n                                 'Referer': 'https://maya.tase.co.il/'},\n         \
         \               timeout=aiohttp.ClientTimeout(total=12),\n                    ) as response:\n                   \
@@ -3167,67 +3194,74 @@ jobs:
         \                seen_dates.update(row['date'] for row in new_rows)\n                if len(rows) < 30:\n        \
         \            break\n            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError,\n                 \
         \   TypeError, csv.Error) as error:\n                print(f'⚠️ MAYA {fid}: {type(error).__name__}')\n           \
-        \     break\n    if history:\n        result = returns_from_nav_history(history, fid, today=today)\n        if result.get('update_date')\
-        \ and result.get('daily') is not None:\n            result['source_url'] = f'https://maya.tase.co.il/en/funds/mutual-funds'\n\
-        \            print(f'✅ Verified MAYA NAV {fid} date={result[\"update_date\"]}')\n            return result\n    #\
-        \ Strict Funder fall-through: fundData.fundNum matches, chart ends on the\n    # dated redemption quote, and 1day\
-        \ return agrees with the NAV arithmetic.\n    if funder_blocked.is_set():\n        return {}\n    from modules.portfolio\
-        \ import parse_funder_portfolio\n    try:\n        async with funder_gate:\n            if funder_blocked.is_set():\n\
-        \                return {}\n            async with session.get(f'https://www.funder.co.il/fund/{fid}',\n         \
-        \                          timeout=aiohttp.ClientTimeout(total=12)) as response:\n                status = response.status\n\
-        \                body = await response.text(errors='ignore')\n        if status in {401, 403, 429} or is_access_challenge(body):\n\
-        \            funder_blocked.set()\n            print(f'⚠️ Funder {fid}: HTTP {status}; stop this run')\n         \
-        \   return {}\n        if status != 200:\n            return {}\n        # For a third-party independent fallback,\
-        \ require an explicit ILS\n        # currency tag. Unknown currency cannot be silently assumed.\n        match = re.search(r'\\\
-        bvar\\s+fundData\\s*=\\s*', body)\n        if not match:\n            return {}\n        fund_json, _ = json.JSONDecoder().raw_decode(body[match.end():])\n\
-        \        record = fund_json['x'][0]\n        currency = str(record.get('currency') or record.get('currencyCode') or\
-        \ '').upper()\n        if currency not in {'ILS', 'NIS', '1', '₪'}:\n            return {}\n        history, quote\
-        \ = parse_funder_portfolio(body, fid, today)\n        if not quote or not history:\n            return {}\n      \
-        \  result = returns_from_nav_history(history, fid, today=today)\n        if (result.get('update_date') != quote['date']\n\
-        \                or result.get('daily') is None\n                or abs(result['daily'] - float(quote['daily'])) >\
-        \ 0.11):\n            return {}\n        result['source_url'] = f'https://www.funder.co.il/fund/{fid}'\n        print(f'✅\
-        \ Verified Funder NAV {fid} date={result[\"update_date\"]}')\n        return result\n    except (aiohttp.ClientError,\
-        \ asyncio.TimeoutError, KeyError, ValueError,\n            IndexError, TypeError, ArithmeticError) as error:\n   \
-        \     print(f'⚠️ Funder {fid}: {type(error).__name__}')\n    return {}\n\n\n\nclass PublicFundSources:\n    def __init__(self,\
-        \ session, state, today):\n        self.session, self.state, self.today = session, state, today\n        self.blocked,\
-        \ self.catalog, self.data = set(), {}, {}\n        self.limiters = {s: asyncio.Semaphore(2) for s in ('Bizportal',\
-        \ 'MAYA')}\n        self.biz_denied = asyncio.Event()\n        self.source_names = []\n\n    async def text(self,\
-        \ source, url, payload=None):\n        async with self.limiters[source]:\n            if source in self.blocked:\n\
-        \                return ''\n            try:\n                options = {'timeout': aiohttp.ClientTimeout(total=20)}\n\
-        \                if source == 'MAYA':\n                    options['headers'] = {'Accept-Language': 'he-IL'}\n   \
-        \             request = (self.session.post(url, json=payload, **options) if payload is not None\n                \
-        \           else self.session.get(url, **options))\n                async with request as response:\n            \
-        \        body = await response.text(errors='ignore')\n                    if response.status in {401, 403, 429} or\
-        \ is_access_challenge(body):\n                        self.blocked.add(source)\n                        if source\
-        \ == 'Bizportal':\n                            self.biz_denied.set()\n                        print(f'::warning::{source}:\
-        \ access restricted; no further requests this run')\n                        return ''\n                    if response.status\
-        \ != 200:\n                        return ''\n                return body\n            except (aiohttp.ClientError,\
-        \ asyncio.TimeoutError):\n                return ''\n\n    async def biz_catalog(self):\n        body = await self.text('Bizportal',\
-        \ BIZ_LIST)\n        # Discover the live JSON filename from the page; it changes over time.\n        match = re.search(r'https://www\\\
-        .bizportal\\.co\\.il/json/mutualfunds/[\\w-]+\\.json', body)\n        if not match:\n            return []\n     \
-        \   data = await self.text('Bizportal', match[0])\n        try:\n            return parse_biz_catalog(data)\n    \
-        \    except (ValueError, TypeError):\n            return []\n\n    async def maya_catalog(self):\n        body = await\
-        \ self.text('MAYA', MAYA + '/mutual/file', {})\n        try:\n            return parse_maya_catalog(body, self.today)\n\
-        \        except (ValueError, TypeError, csv.Error):\n            return []\n\n    async def listing(self):\n     \
-        \   biz, maya = await asyncio.gather(self.biz_catalog(), self.maya_catalog())\n        found = {}\n        for source,\
-        \ rows in (('Bizportal', biz), ('MAYA', maya)):\n            if len(rows) < 100:\n                continue\n     \
-        \       self.source_names.append(source)\n            for row in rows:\n                previous = found.get(row['fund_id'])\n\
-        \                # Prefer the official dated NAV. Disagreement is kept and checked later.\n                if previous:\n\
-        \                    row = dict(row, other_quote=previous)\n                found[row['fund_id']] = row\n        self.catalog\
-        \ = found\n        if found:\n            self.state['source_catalog'] = {'at': self.today.isoformat(),\n        \
-        \        'rows': [{'fund_id': r['fund_id'], 'name': r['name']} for r in found.values()]}\n            return list(found.values())\n\
-        \        cached = self.state.get('source_catalog') or {}\n        try:\n            age = (self.today - date.fromisoformat(cached['at'])).days\n\
-        \            if 0 <= age <= 7:\n                self.catalog = {r['fund_id']: dict(r, daily=None, source='cache')\
-        \ for r in cached['rows']\n                                if fund_id(r.get('fund_id')) and r.get('name')}\n     \
-        \   except (KeyError, ValueError, TypeError):\n            pass\n        return list(self.catalog.values())\n\n  \
-        \  def cached(self, row):\n        cached = self.state.get('source_history') or {}\n        record = cached.get(row['fund_id'])\
-        \ or {}\n        history = record.get('points', []) if record.get('source') == row.get('source') else []\n       \
-        \ cutoff = (self.today - timedelta(days=90)).isoformat()\n        history = [p for p in history if isinstance(p, dict)\
-        \ and cutoff <= str(p.get('date', '')) <= self.today.isoformat()]\n        if row.get('date') and row.get('price')\
-        \ and row.get('daily') is not None:\n            price = parse_optional_float(row['price'])\n            # A revised\
-        \ publication invalidates the old series until it is refetched.\n            if any(p['date'] == row['date'] and parse_optional_float(p.get('price'))\
-        \ != price for p in history):\n                history = []\n            history = [p for p in history if p['date']\
-        \ != row['date']]\n            if price is not None and price > 0:\n                history.append({'date': row['date'],\
+        \     break\n    if history:\n        history.sort(key=lambda row: row['date'])\n        latest = history[-1]\n  \
+        \      if observed is not None:\n            observed.update(last_nav_date=latest['date'],\n                     \
+        \       last_nav_price=latest['price'],\n                            point_count=len(history))\n        from modules.market\
+        \ import israeli_nav_sessions_behind\n        behind = israeli_nav_sessions_behind(latest['date'], today)\n      \
+        \  print(f'MAYA {fid}: raw_latest_NAV={latest[\"date\"]}, '\n              f'unit=ILS_AGOROT, completed_XTAE_sessions={behind},\
+        \ '\n              f'points={len(history)}')\n        result = returns_from_nav_history(history, fid, today=today)\n\
+        \        if result.get('update_date') and result.get('daily') is not None:\n            result['source_url'] = f'https://maya.tase.co.il/en/funds/mutual-funds'\n\
+        \            print(f'✅ Verified MAYA NAV {fid} date={result[\"update_date\"]}')\n            return result\n     \
+        \   print(f'::warning::MAYA {fid}: dated NAV exists but is stale/incomplete; '\n              f'do not publish its\
+        \ return as current')\n    # Strict Funder fall-through: fundData.fundNum matches, chart ends on the\n    # dated\
+        \ redemption quote, and 1day return agrees with the NAV arithmetic.\n    if funder_blocked.is_set():\n        return\
+        \ {}\n    from modules.portfolio import parse_funder_portfolio\n    try:\n        async with funder_gate:\n      \
+        \      if funder_blocked.is_set():\n                return {}\n            async with session.get(f'https://www.funder.co.il/fund/{fid}',\n\
+        \                                   timeout=aiohttp.ClientTimeout(total=12)) as response:\n                status\
+        \ = response.status\n                body = await response.text(errors='ignore')\n        if status in {401, 403,\
+        \ 429} or is_access_challenge(body):\n            funder_blocked.set()\n            print(f'⚠️ Funder {fid}: HTTP\
+        \ {status}; stop this run')\n            return {}\n        if status != 200:\n            return {}\n        # For\
+        \ a third-party independent fallback, require an explicit ILS\n        # currency tag. Unknown currency cannot be\
+        \ silently assumed.\n        match = re.search(r'\\bvar\\s+fundData\\s*=\\s*', body)\n        if not match:\n    \
+        \        return {}\n        fund_json, _ = json.JSONDecoder().raw_decode(body[match.end():])\n        record = fund_json['x'][0]\n\
+        \        currency = str(record.get('currency') or record.get('currencyCode') or '').upper()\n        if currency not\
+        \ in {'ILS', 'NIS', '1', '₪'}:\n            return {}\n        history, quote = parse_funder_portfolio(body, fid,\
+        \ today)\n        if not quote or not history:\n            return {}\n        result = returns_from_nav_history(history,\
+        \ fid, today=today)\n        if (result.get('update_date') != quote['date']\n                or result.get('daily')\
+        \ is None\n                or abs(result['daily'] - float(quote['daily'])) > 0.11):\n            return {}\n     \
+        \   result['source_url'] = f'https://www.funder.co.il/fund/{fid}'\n        print(f'✅ Verified Funder NAV {fid} date={result[\"\
+        update_date\"]}')\n        return result\n    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, ValueError,\n\
+        \            IndexError, TypeError, ArithmeticError) as error:\n        print(f'⚠️ Funder {fid}: {type(error).__name__}')\n\
+        \    return {}\n\n\n\nclass PublicFundSources:\n    def __init__(self, session, state, today):\n        self.session,\
+        \ self.state, self.today = session, state, today\n        self.blocked, self.catalog, self.data = set(), {}, {}\n\
+        \        self.limiters = {s: asyncio.Semaphore(2) for s in ('Bizportal', 'MAYA')}\n        self.biz_denied = asyncio.Event()\n\
+        \        self.source_names = []\n\n    async def text(self, source, url, payload=None):\n        async with self.limiters[source]:\n\
+        \            if source in self.blocked:\n                return ''\n            try:\n                options = {'timeout':\
+        \ aiohttp.ClientTimeout(total=20)}\n                if source == 'MAYA':\n                    options['headers'] =\
+        \ {'Accept-Language': 'he-IL'}\n                request = (self.session.post(url, json=payload, **options) if payload\
+        \ is not None\n                           else self.session.get(url, **options))\n                async with request\
+        \ as response:\n                    body = await response.text(errors='ignore')\n                    if response.status\
+        \ in {401, 403, 429} or is_access_challenge(body):\n                        self.blocked.add(source)\n           \
+        \             if source == 'Bizportal':\n                            self.biz_denied.set()\n                     \
+        \   print(f'::warning::{source}: access restricted; no further requests this run')\n                        return\
+        \ ''\n                    if response.status != 200:\n                        return ''\n                return body\n\
+        \            except (aiohttp.ClientError, asyncio.TimeoutError):\n                return ''\n\n    async def biz_catalog(self):\n\
+        \        body = await self.text('Bizportal', BIZ_LIST)\n        # Discover the live JSON filename from the page; it\
+        \ changes over time.\n        match = re.search(r'https://www\\.bizportal\\.co\\.il/json/mutualfunds/[\\w-]+\\.json',\
+        \ body)\n        if not match:\n            return []\n        data = await self.text('Bizportal', match[0])\n   \
+        \     try:\n            return parse_biz_catalog(data)\n        except (ValueError, TypeError):\n            return\
+        \ []\n\n    async def maya_catalog(self):\n        body = await self.text('MAYA', MAYA + '/mutual/file', {})\n   \
+        \     try:\n            return parse_maya_catalog(body, self.today)\n        except (ValueError, TypeError, csv.Error):\n\
+        \            return []\n\n    async def listing(self):\n        biz, maya = await asyncio.gather(self.biz_catalog(),\
+        \ self.maya_catalog())\n        found = {}\n        for source, rows in (('Bizportal', biz), ('MAYA', maya)):\n  \
+        \          if len(rows) < 100:\n                continue\n            self.source_names.append(source)\n         \
+        \   for row in rows:\n                previous = found.get(row['fund_id'])\n                # Prefer the official\
+        \ dated NAV. Disagreement is kept and checked later.\n                if previous:\n                    row = dict(row,\
+        \ other_quote=previous)\n                found[row['fund_id']] = row\n        self.catalog = found\n        if found:\n\
+        \            self.state['source_catalog'] = {'at': self.today.isoformat(),\n                'rows': [{'fund_id': r['fund_id'],\
+        \ 'name': r['name']} for r in found.values()]}\n            return list(found.values())\n        cached = self.state.get('source_catalog')\
+        \ or {}\n        try:\n            age = (self.today - date.fromisoformat(cached['at'])).days\n            if 0 <=\
+        \ age <= 7:\n                self.catalog = {r['fund_id']: dict(r, daily=None, source='cache') for r in cached['rows']\n\
+        \                                if fund_id(r.get('fund_id')) and r.get('name')}\n        except (KeyError, ValueError,\
+        \ TypeError):\n            pass\n        return list(self.catalog.values())\n\n    def cached(self, row):\n      \
+        \  cached = self.state.get('source_history') or {}\n        record = cached.get(row['fund_id']) or {}\n        history\
+        \ = record.get('points', []) if record.get('source') == row.get('source') else []\n        cutoff = (self.today -\
+        \ timedelta(days=90)).isoformat()\n        history = [p for p in history if isinstance(p, dict) and cutoff <= str(p.get('date',\
+        \ '')) <= self.today.isoformat()]\n        if row.get('date') and row.get('price') and row.get('daily') is not None:\n\
+        \            price = parse_optional_float(row['price'])\n            # A revised publication invalidates the old series\
+        \ until it is refetched.\n            if any(p['date'] == row['date'] and parse_optional_float(p.get('price')) !=\
+        \ price for p in history):\n                history = []\n            history = [p for p in history if p['date'] !=\
+        \ row['date']]\n            if price is not None and price > 0:\n                history.append({'date': row['date'],\
         \ 'price': price})\n        return sorted(history, key=lambda p: p['date'])\n\n    def remember(self, fid, history,\
         \ source):\n        if history:\n            cutoff = (self.today - timedelta(days=90)).isoformat()\n            self.state.setdefault('source_history',\
         \ {})[fid] = {'source': source,\n                'points': [p for p in history if p['date'] >= cutoff][-100:]}\n\n\
@@ -3730,7 +3764,64 @@ jobs:
         \            session, \"5132220\", date(2026, 12, 8), asyncio.Semaphore(1),\n            asyncio.Semaphore(1), blocked_maya,\
         \ blocked_funder)\n        self.assertEqual(data, {})\n        self.assertEqual(session.calls, 0)\n\n    def test_maya_rejects_fund_id_mismatch(self):\n\
         \        csv_text = \"מס' קרן,תאריך,מחיר פדיון\\\\n5132221,07.12.2026,100\\\\n\"\n        self.assertEqual(fund_sources.parse_maya_history(\n\
-        \            csv_text, \"5132220\", date(2026, 12, 8)), [])\nEOF\n"
+        \            csv_text, \"5132220\", date(2026, 12, 8)), [])\nEOF\n\ncat << 'EOF' > tests/test_nav_freshness.py\n\"\
+        \"\"Regressions for 2026 Israeli mutual-fund NAV publication lag (no live HTTP).\"\"\"\nimport asyncio\nimport unittest\n\
+        from datetime import date, datetime, timedelta\nfrom unittest.mock import AsyncMock, patch\nfrom zoneinfo import ZoneInfo\n\
+        \nfrom modules import market, fund_sources\n\n\nIL = ZoneInfo(\"Asia/Jerusalem\")\n\n\nclass NavCalendarTests(unittest.TestCase):\n\
+        \    def test_december_third_is_two_completed_tase_sessions_old_by_tuesday_noon(self):\n        asof = datetime(2026,\
+        \ 12, 8, 13, 17, tzinfo=IL)\n        self.assertEqual(market.israeli_nav_sessions_behind(\"2026-12-03\", asof), 2)\n\
+        \        self.assertFalse(market.israeli_nav_is_fresh(\"2026-12-03\", asof))\n\n    def test_friday_is_a_trading_day_from_january_2026(self):\n\
+        \        asof = date(2026, 12, 8)\n        self.assertEqual(market.israeli_nav_sessions_behind(\"2026-12-04\", asof),\
+        \ 1)\n        self.assertTrue(market.israeli_nav_is_fresh(\"2026-12-04\", asof))\n\n    def test_sunday_is_not_a_trading_day_after_transition(self):\n\
+        \        self.assertEqual(market.israeli_nav_sessions_behind(\"2026-12-04\",\n                                   \
+        \                         date(2026, 12, 7)), 0)\n\n    def test_previous_monday_nav_is_recent_on_tuesday(self):\n\
+        \        self.assertEqual(market.israeli_nav_sessions_behind(\"2026-12-07\",\n                                   \
+        \                         date(2026, 12, 8)), 0)\n\n    def test_after_close_counts_current_session(self):\n     \
+        \   asof = datetime(2026, 12, 8, 23, 15, tzinfo=IL)\n        self.assertEqual(market.israeli_nav_sessions_behind(\"\
+        2026-12-03\", asof), 3)\n\n    def test_provisional_same_day_nav_before_close_rejected(self):\n        asof = datetime(2026,\
+        \ 12, 8, 13, 0, tzinfo=IL)\n        self.assertIsNone(market.israeli_nav_sessions_behind(\"2026-12-08\", asof))\n\n\
+        \    def test_calendar_gap_and_source_future_date_fail_closed(self):\n        self.assertIsNone(market.israeli_nav_sessions_behind(\"\
+        2026-12-09\",\n                                                              date(2026, 12, 8)))\n        with patch.object(market,\
+        \ \"get_calendar\", side_effect=ValueError(\"no XTAE schedule\")):\n            self.assertFalse(market.israeli_nav_is_fresh(\"\
+        2026-12-07\",\n                                                         date(2026, 12, 8)))\n\n    def test_election_day_2026_is_exchange_holiday(self):\n\
+        \        # XTAE versions may predate the official election-day closure.\n        self.assertEqual(market.israeli_nav_sessions_behind(\"\
+        2026-10-26\",\n                                                            date(2026, 10, 29)), 1)\n\n\nclass NavParserTests(unittest.TestCase):\n\
+        \    def test_maya_parser_sorts_dates_not_server_row_order(self):\n        csv_text = (\"מס' קרן,תאריך,מחיר פדיון\\\
+        n\"\n                    \"5140744,03.12.2026,130.00\\n\"\n                    \"5140744,07.12.2026,140.00\\n\"\n\
+        \                    \"5140744,02.12.2026,125.00\\n\")\n        rows = fund_sources.parse_maya_history(csv_text, \"\
+        5140744\", date(2026, 12, 8))\n        self.assertEqual([p[\"date\"] for p in rows],\n                         [\"\
+        2026-12-02\", \"2026-12-03\", \"2026-12-07\"])\n        calc = market.returns_from_nav_history(rows, \"5140744\",\n\
+        \                                              today=date(2026, 12, 8))\n        self.assertEqual(calc[\"update_date\"\
+        ], \"2026-12-07\")\n        self.assertEqual(calc[\"daily\"], 7.69)\n\n    def test_stale_nav_has_no_daily_mtd_ytd_or_chart_signal(self):\n\
+        \        history = [{\"date\": \"2026-12-02\", \"price\": 100.0},\n                   {\"date\": \"2026-12-03\", \"\
+        price\": 110.0}]\n        result = market.returns_from_nav_history(history, \"5140744\",\n                       \
+        \                          today=date(2026, 12, 8))\n        self.assertEqual(result, dict(market.EMPTY_RETURNS))\n\
+        \n    def test_recent_nav_is_not_zeroed(self):\n        history = [{\"date\": \"2026-12-03\", \"price\": 100.0},\n\
+        \                   {\"date\": \"2026-12-07\", \"price\": 102.0}]\n        result = market.returns_from_nav_history(history,\
+        \ \"5140744\",\n                                                 today=date(2026, 12, 8))\n        self.assertEqual(result[\"\
+        daily\"], 2.0)\n        self.assertEqual(result[\"update_date\"], \"2026-12-07\")\n\n\nclass MayaFallbackTests(unittest.IsolatedAsyncioTestCase):\n\
+        \    async def test_stale_maya_csv_is_rejected_without_funder_substitution(self):\n        class FakeResponse:\n \
+        \           status = 200\n            async def __aenter__(self): return self\n            async def __aexit__(self,\
+        \ *args): return None\n            async def text(self, **kwargs):\n                return (\"מס' קרן,תאריך,מחיר פדיון\\\
+        n\"\n                        \"5140744,02.12.2026,120.00\\n\"\n                        \"5140744,03.12.2026,121.00\\\
+        n\")\n        class FakeSession:\n            def __init__(self): self.posts = 0\n            def post(self, *args,\
+        \ **kwargs):\n                self.posts += 1\n                return FakeResponse()\n            def get(self, *args,\
+        \ **kwargs):\n                raise AssertionError(\"blocked Funder should not be requested\")\n\n        funder_denied\
+        \ = asyncio.Event()\n        funder_denied.set()\n        session = FakeSession()\n        row = await fund_sources.verified_sector_nav(\n\
+        \            session, \"5140744\", date(2026, 12, 8),\n            asyncio.Semaphore(1), asyncio.Semaphore(1),\n \
+        \           asyncio.Event(), funder_denied, history_days=120, max_history_pages=4)\n        self.assertEqual(row,\
+        \ {})\n        self.assertEqual(session.posts, 1)\n\n    async def test_sector_final_gate_rejects_stale_row_even_from_mocked_fallback(self):\n\
+        \        class FakeSession:\n            async def __aenter__(self): return self\n            async def __aexit__(self,\
+        \ *args): return None\n        class Clock(datetime):\n            @classmethod\n            def now(cls, tz=None):\n\
+        \                return cls(2026, 12, 8, 13, 17, tzinfo=tz)\n\n        async def page(_session, fid, *_args):\n  \
+        \          return fid, dict(market.EMPTY_RETURNS, access_denied=True)\n        async def history(*_args):\n      \
+        \      return []\n        stale = dict(fund_id=\"5140744\", nav_currency=\"ILS_AGOROT\",\n                     update_date=\"\
+        2026-12-03\", daily=9, mtd=4, ytd=15)\n        with (patch.object(market, \"datetime\", Clock),\n              patch.object(market.aiohttp,\
+        \ \"ClientSession\", return_value=FakeSession()),\n              patch.object(market, \"fetch_bizportal_page\", new=page),\n\
+        \              patch.object(market, \"fetch_bizportal_price_history\", new=history),\n              patch(\"modules.fund_sources.verified_sector_nav\"\
+        ,\n                    new=AsyncMock(return_value=stale))):\n            result = await market.fetch_all_israeli_funds({\"\
+        AI\": {\"fund_id\": \"5140744\"}})\n        self.assertEqual(result[\"AI\"], dict(market.EMPTY_RETURNS))\n\n\nif __name__\
+        \ == \"__main__\":\n    unittest.main()\nEOF\n"
     - name: Install Python Dependencies
       run: 'set -euo pipefail
 
@@ -3744,23 +3835,55 @@ jobs:
       run: python -m unittest discover -s tests -v
     - name: Probe MAYA and Funder NAV (manual, no Telegram)
       if: ${{ github.event_name == 'workflow_dispatch' && inputs.nav_diagnostics == true }}
-      run: "python - <<'PY'\nimport asyncio\nfrom datetime import datetime\nfrom zoneinfo import ZoneInfo\nimport aiohttp\n\
-        from modules import fund_sources\nfrom modules.config import SECTORS_CONFIG\n\nasync def main():\n    today = datetime.now(ZoneInfo(\"\
-        Asia/Jerusalem\")).date()\n    ids = list(dict.fromkeys(str(item[\"fund_id\"]) for item in SECTORS_CONFIG.values()\n\
-        \                             if item.get(\"fund_id\")))[:3]\n    timeout = aiohttp.ClientTimeout(total=25)\n    async\
-        \ with aiohttp.ClientSession(timeout=timeout) as session:\n        for source in (\"MAYA\", \"Funder\"):\n       \
-        \     print(f\"=== LIVE {source} NAV PROBE; expected fund ID and date verified ===\")\n            blocked = asyncio.Event()\n\
-        \            other = asyncio.Event()\n            other.set()\n            for fid in ids:\n                try:\n\
-        \                    nav = await fund_sources.verified_sector_nav(\n                        session, fid, today, asyncio.Semaphore(1),\
-        \ asyncio.Semaphore(1),\n                        blocked if source == \"MAYA\" else other,\n                     \
-        \   other if source == \"MAYA\" else blocked)\n                    ok = (nav.get(\"fund_id\") == fid and\n       \
-        \                   bool(nav.get(\"update_date\")) and\n                          nav.get(\"daily\") is not None)\n\
-        \                    print(f\"{source} fund_id={fid} validated={ok} \"\n                          f\"nav_date={nav.get('update_date',\
-        \ 'unavailable')} \"\n                          f\"unit={nav.get('nav_currency', 'unavailable')} \"\n            \
-        \              f\"source={nav.get('source_url', 'unavailable')}\")\n                except Exception as error:\n \
-        \                   print(f\"{source} fund_id={fid} unavailable: {type(error).__name__}\")\n                if blocked.is_set():\n\
-        \                    print(f\"{source}: rate limited or access denied; further calls skipped\")\n                \
-        \    break\nasyncio.run(main())\nPY"
+      run: "python - <<'PY'\n\"\"\"Manual-only live diagnostics. Never sends Telegram messages or writes NAV cache.\"\"\"\n\
+        import asyncio\nfrom datetime import datetime\nfrom zoneinfo import ZoneInfo\n\nimport aiohttp\nfrom modules import\
+        \ fund_sources\nfrom modules.config import SECTORS_CONFIG\nfrom modules.market import israeli_nav_sessions_behind,\
+        \ israeli_nav_is_fresh\n\n\nasync def main():\n    now_il = datetime.now(ZoneInfo(\"Asia/Jerusalem\"))\n    today\
+        \ = now_il.date()\n    funds = list(dict.fromkeys(str(cfg[\"fund_id\"]) for cfg in SECTORS_CONFIG.values()\n     \
+        \                          if cfg.get(\"fund_id\")))\n    print(f\"=== LIVE NAV AUDIT: {len(funds)} sector funds;\
+        \ Israel {now_il.isoformat()} ===\")\n    timeout = aiohttp.ClientTimeout(total=25)\n    async with aiohttp.ClientSession(timeout=timeout)\
+        \ as session:\n        catalog = {}\n        try:\n            async with session.post(\n                fund_sources.MAYA\
+        \ + \"/mutual/file\", json={},\n                headers={\"Accept-Language\": \"he-IL\"},\n                timeout=aiohttp.ClientTimeout(total=20),\n\
+        \            ) as response:\n                body = await response.text(errors=\"ignore\")\n                status\
+        \ = response.status\n            if status == 200:\n                catalog = {row[\"fund_id\"]: row[\"date\"]\n \
+        \                          for row in fund_sources.parse_maya_catalog(body, today)}\n            print(f\"MAYA catalog:\
+        \ HTTP {status}; parsed={len(catalog)}\")\n        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError,\
+        \ TypeError) as error:\n            print(f\"MAYA catalog unavailable: {type(error).__name__}\")\n\n        maya_denied,\
+        \ funder_disabled = asyncio.Event(), asyncio.Event()\n        funder_disabled.set()\n        maya_gate = asyncio.Semaphore(2)\n\
+        \        # Limit total simultaneous fund probes to avoid HTTP 429.\n        workers = asyncio.Semaphore(2)\n\n   \
+        \     async def maya_probe(fid):\n            observed = {}\n            async with workers:\n                try:\n\
+        \                    nav = await fund_sources.verified_sector_nav(\n                        session, fid, today, maya_gate,\
+        \ asyncio.Semaphore(1),\n                        maya_denied, funder_disabled,\n                        history_days=120,\
+        \ max_history_pages=6, observed=observed,\n                    )\n                    raw_day = observed.get(\"last_nav_date\"\
+        )\n                    listed_day = catalog.get(fid)\n                    sessions = israeli_nav_sessions_behind(raw_day,\
+        \ now_il) if raw_day else None\n                    verified = bool(nav.get(\"fund_id\") == fid\n                \
+        \                    and nav.get(\"update_date\") == raw_day\n                                    and nav.get(\"nav_currency\"\
+        ) == \"ILS_AGOROT\"\n                                    and nav.get(\"daily\") is not None\n                    \
+        \                and israeli_nav_is_fresh(raw_day, now_il)\n                                    and (not listed_day\
+        \ or listed_day <= raw_day))\n                    print(f\"MAYA fund_id={fid} validated={verified} \"\n          \
+        \                f\"history_latest={raw_day or 'unavailable'} \"\n                          f\"catalog_latest={listed_day\
+        \ or 'unavailable'} \"\n                          f\"completed_XTAE_sessions={sessions} \"\n                     \
+        \     f\"NAV_agorot={observed.get('last_nav_price', 'unavailable')} \"\n                          f\"points={observed.get('point_count',\
+        \ 0)}\")\n                    if listed_day and raw_day and listed_day > raw_day:\n                        print(f\"\
+        ::warning::MAYA {fid}: catalog is newer than historical CSV; \"\n                              \"do not trust old\
+        \ historical NAV\")\n                    return verified\n                except (aiohttp.ClientError, asyncio.TimeoutError,\
+        \ ValueError,\n                        KeyError, TypeError) as error:\n                    print(f\"MAYA fund_id={fid}\
+        \ validated=False reason={type(error).__name__}\")\n                    return False\n\n        tasks = {fid: asyncio.create_task(maya_probe(fid))\
+        \ for fid in funds}\n        done, pending = await asyncio.wait(list(tasks.values()), timeout=240)\n        if pending:\n\
+        \            for fid, task in tasks.items():\n                if task in pending:\n                    print(f\"MAYA\
+        \ fund_id={fid} validated=False reason=probe_timeout\")\n                    task.cancel()\n            await asyncio.gather(*pending,\
+        \ return_exceptions=True)\n        success = sum(bool(task.result()) for task in done if not task.cancelled() and\n\
+        \                      task.exception() is None)\n        print(f\"MAYA validated fresh history: {success}/{len(funds)};\
+        \ \"\n              f\"full official NAV data availability must be checked from these logs\")\n\n        # Funder\
+        \ is a single-domain breaker: stop immediately on 403/429.\n        maya_disabled, funder_denied = asyncio.Event(),\
+        \ asyncio.Event()\n        maya_disabled.set()\n        for fid in funds:\n            try:\n                nav =\
+        \ await fund_sources.verified_sector_nav(\n                    session, fid, today, asyncio.Semaphore(1), asyncio.Semaphore(1),\n\
+        \                    maya_disabled, funder_denied)\n                print(f\"Funder fund_id={fid} validated={bool(nav.get('fund_id')\
+        \ == fid and nav.get('daily') is not None)} \"\n                      f\"date={nav.get('update_date', 'unavailable')}\"\
+        )\n            except (aiohttp.ClientError, asyncio.TimeoutError, KeyError,\n                    ValueError, TypeError)\
+        \ as error:\n                print(f\"Funder fund_id={fid} validated=False reason={type(error).__name__}\")\n    \
+        \        if funder_denied.is_set():\n                print(\"Funder: blocked (HTTP 403/429); no further fund requests\"\
+        )\n                break\n\n\nasyncio.run(main())\nPY"
     - name: Run Analytics Engine
       env:
         BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
