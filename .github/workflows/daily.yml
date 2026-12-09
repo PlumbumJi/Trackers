@@ -1239,17 +1239,17 @@ jobs:
         \ IL_CONCURRENCY, IL_REQUEST_TIMEOUT,\n    _FundHTML, _clean_text, parse_bizportal_page, is_access_challenge,\n)\n\
         from modules.telegram_sender import send_to_telegram\nfrom modules.config import BOT_NAME, HEADERS\n\n# Quantities\
         \ transcribed from the latest supplied portfolio screenshot; update after trades.\n# Israeli fund quotes are in agorot:\
-        \ quantity * quote / 100 = value in ILS.\nHOLDINGS = (\n    ('5103692', 'Meitav Sky', '733'),\n    ('5132014', 'Ayalon\
+        \ quantity * quote / 100 = value in ILS.\nHOLDINGS = (\n    ('5103692', 'Meitav Sky', '763'),\n    ('5132014', 'Ayalon\
         \ Green Israel', '754'),\n    ('5132220', 'More Cloud Cyber', '522'),\n    ('5132303', 'Eylim Banks', '193'),\n  \
         \  ('5134135', 'MTF Metals & Minerals', '1322'),\n    ('5137534', 'Eylim AI', '442'),\n    ('5140983', 'Ayalon Insurance',\
         \ '251'),\n)\n# Direct US stock positions from the latest bank screenshot.\n# Cost basis is in ILS: displayed market\
-        \ value minus displayed accumulated P/L.\nSTOCK_HOLDINGS = (\n    ('NVDA', 'NVDA', '10', 'USD', '4983.17'),\n    ('ANT',\
-        \ 'ANT', '10', 'USD', '3369.67'),\n)\n# Acquisition basis inferred from the latest supplied bank screenshot:\n# displayed\
+        \ value minus displayed accumulated P/L.\nSTOCK_HOLDINGS = (\n    ('NVDA', 'NVDA', '10', 'USD', '5030.66'),\n    ('ANT',\
+        \ 'ANT', '10', 'USD', '3269.00'),\n)\n# Acquisition basis inferred from the latest supplied bank screenshot:\n# displayed\
         \ market value minus displayed accumulated P/L (rounded bank amounts).\n# Update BOTH quantity and basis after any\
-        \ trade; never infer trades from price changes.\nPURCHASE_BASIS = {\n    '5103692': ('733', '7353.24'),\n    '5132014':\
-        \ ('754', '1272.98'),\n    '5132220': ('522', '1100.86'),\n    '5132303': ('193', '796.99'),\n    '5134135': ('1322',\
-        \ '2296.98'),\n    '5137534': ('442', '824.64'),\n    '5140983': ('251', '405.29'),\n    'NVDA': ('10', '4983.17'),\n\
-        \    'ANT': ('10', '3369.67'),\n}\nSTATE = Path('portfolio_snapshots.json')\nTZ = ZoneInfo('Asia/Jerusalem')\nLABELS\
+        \ trade; never infer trades from price changes.\nPURCHASE_BASIS = {\n    '5103692': ('763', '7645.57'),\n    '5132014':\
+        \ ('754', '1272.98'),\n    '5132220': ('522', '1082.11'),\n    '5132303': ('193', '797.00'),\n    '5134135': ('1322',\
+        \ '2296.98'),\n    '5137534': ('442', '824.64'),\n    '5140983': ('251', '405.29'),\n    'NVDA': ('10', '5030.66'),\n\
+        \    'ANT': ('10', '3269.00'),\n}\nSTATE = Path('portfolio_snapshots.json')\nTZ = ZoneInfo('Asia/Jerusalem')\nLABELS\
         \ = {'5103692': 'Meitav Sky', '5132014': 'Ayalon Green', '5132220': 'More Cloud Cyber',\n          '5132303': 'Eylim\
         \ Banks', '5134135': 'MTF Metals',\n          '5137534': 'Eylim AI', '5140983': 'Ayalon Insurance',\n          'NVDA':\
         \ 'NVDA', 'ANT': 'ANT'}\n\n\ndef parse_funder_portfolio(body, fund_id, today):\n    \"\"\"Read the dated redemption\
@@ -2062,7 +2062,7 @@ jobs:
         \        from modules.portfolio import build_report, HOLDINGS, TZ\n        from datetime import datetime\n       \
         \ now = datetime(2026, 9, 28, 8, 20, tzinfo=TZ)\n        quotes = {h[0]: {'price': p, 'date': None} for h, p in zip(\n\
         \            HOLDINGS, ['1017.6', '120.86', '383.27', '171.75', '207.5', '192.45', '175.10'])}\n        text, saved,\
-        \ _ = build_report({}, {}, now, quotes)\n        self.assertIn('14 735.72', text)\n        self.assertIn('дата не\
+        \ _ = build_report({}, {}, now, quotes)\n        self.assertIn('15 041.00', text)\n        self.assertIn('дата не\
         \ указана', text)\n        quotes['5103692']['price'] = '1018.6'\n        text, _, _ = build_report({}, {'2026-09-27':\
         \ saved}, now, quotes)\n        self.assertNotIn('День: \U0001F7E9▲ +6.74 ₪', text)\n        self.assertIn('дневное\
         \ изменение не подтверждено', text)\n        self.assertNotIn('Новой даты цены нет', text)\n        text, saved, _\
@@ -2073,25 +2073,26 @@ jobs:
         \    def setUp(self):\n        # Keep the historical 05.10 fixture at the quantities shown that day.\n        old_holdings\
         \ = list(portfolio.HOLDINGS)\n        old_holdings[0] = (old_holdings[0][0], old_holdings[0][1], '674')\n        self.enterContext(patch.object(portfolio,\
         \ 'HOLDINGS', old_holdings))\n        self.enterContext(patch.object(portfolio, 'STOCK_HOLDINGS', ()))\n        self.enterContext(patch.dict(portfolio.PURCHASE_BASIS,\
-        \ {'5103692': ('674', '6774.37')}))\n        self.now = datetime(2026, 10, 5, 8, 20, tzinfo=portfolio.TZ)\n      \
-        \  self.prices = ['1011.87', '118.05', '378.23', '168.49', '205.12', '189.95', '175.10']\n        self.quotes = {h[0]:\
-        \ {'price': p, 'date': '2026-10-01'}\n                       for h, p in zip(portfolio.HOLDINGS, self.prices)}\n\n\
-        \    def test_bank_values_and_acquisition_basis_are_not_snapshot_returns(self):\n        with patch.object(portfolio_insights,\
-        \ 'comparison_lines', return_value=[]):\n            text, saved, journal = portfolio.build_report({}, {}, self.now,\
-        \ self.quotes)\n        self.assertIn('14 000.41 ₪', text)\n        # Raw quantities * NAV are summed before rounding;\
-        \ screenshot rows are rounded.\n        self.assertIn('С покупки: \U0001F7E9▲ +528.30 ₪ (+3.92%)', text)\n       \
-        \ for expected in ('+45.63 ₪ (+0.67%)', '-382.88 ₪ (-30.08%)',\n                         '+873.50 ₪ (+79.35%)', '-471.80\
-        \ ₪ (-59.20%)',\n                         '+414.71 ₪ (+18.05%)', '+14.94 ₪ (+1.81%)',\n                         '+34.21\
-        \ ₪ (+8.44%)'):\n            self.assertIn(expected, text)\n        self.assertEqual(saved['5132014']['purchase_cost'],\
-        \ '1272.98')\n        self.assertEqual(journal['signals'], [])\n        self.assertNotIn('завершённых сигналов нет',\
-        \ text)\n        self.assertNotIn('Контекст активов', text)\n        self.assertLess(message_length(text), 3900)\n\
-        \        self.assertEqual(len(split_message(text)), 1)\n\n    def test_daily_uses_history_not_old_bot_snapshot_and_labels_unchanged_nav(self):\n\
-        \        fid = '5103692'\n        history = {fid: [{'date': '2026-09-30', 'price': '1000'},\n                    \
-        \     {'date': '2026-10-01', 'price': '1011.87'}]}\n        snapshots = {'2026-10-04': {fid: {'quantity': '674', 'price':\
-        \ '1011.87',\n                                         'date': '2026-10-01'}}}\n        text, _, _ = portfolio.build_report(history,\
-        \ snapshots, self.now, self.quotes)\n        self.assertIn('День 30.09→01.10: \U0001F7E9▲ +80.00 ₪ (+1.19%)', text)\n\
-        \        self.assertNotIn('+0.00 ₪ (+0.00%)', text)\n        self.assertNotIn('День: общего расчёта нет', text)\n\n\
-        \    def test_aggregate_requires_identical_periods_for_all_holdings(self):\n        histories = {h[0]: [{'date': '2026-09-30',\
+        \ {\n            '5103692': ('674', '6774.37'),\n            '5132220': ('522', '1100.86'),\n            '5132303':\
+        \ ('193', '796.99'),\n        }))\n        self.now = datetime(2026, 10, 5, 8, 20, tzinfo=portfolio.TZ)\n        self.prices\
+        \ = ['1011.87', '118.05', '378.23', '168.49', '205.12', '189.95', '175.10']\n        self.quotes = {h[0]: {'price':\
+        \ p, 'date': '2026-10-01'}\n                       for h, p in zip(portfolio.HOLDINGS, self.prices)}\n\n    def test_bank_values_and_acquisition_basis_are_not_snapshot_returns(self):\n\
+        \        with patch.object(portfolio_insights, 'comparison_lines', return_value=[]):\n            text, saved, journal\
+        \ = portfolio.build_report({}, {}, self.now, self.quotes)\n        self.assertIn('14 000.41 ₪', text)\n        # Raw\
+        \ quantities * NAV are summed before rounding; screenshot rows are rounded.\n        self.assertIn('С покупки: \U0001F7E9\
+        ▲ +528.30 ₪ (+3.92%)', text)\n        for expected in ('+45.63 ₪ (+0.67%)', '-382.88 ₪ (-30.08%)',\n             \
+        \            '+873.50 ₪ (+79.35%)', '-471.80 ₪ (-59.20%)',\n                         '+414.71 ₪ (+18.05%)', '+14.94\
+        \ ₪ (+1.81%)',\n                         '+34.21 ₪ (+8.44%)'):\n            self.assertIn(expected, text)\n      \
+        \  self.assertEqual(saved['5132014']['purchase_cost'], '1272.98')\n        self.assertEqual(journal['signals'], [])\n\
+        \        self.assertNotIn('завершённых сигналов нет', text)\n        self.assertNotIn('Контекст активов', text)\n\
+        \        self.assertLess(message_length(text), 3900)\n        self.assertEqual(len(split_message(text)), 1)\n\n  \
+        \  def test_daily_uses_history_not_old_bot_snapshot_and_labels_unchanged_nav(self):\n        fid = '5103692'\n   \
+        \     history = {fid: [{'date': '2026-09-30', 'price': '1000'},\n                         {'date': '2026-10-01', 'price':\
+        \ '1011.87'}]}\n        snapshots = {'2026-10-04': {fid: {'quantity': '674', 'price': '1011.87',\n               \
+        \                          'date': '2026-10-01'}}}\n        text, _, _ = portfolio.build_report(history, snapshots,\
+        \ self.now, self.quotes)\n        self.assertIn('День 30.09→01.10: \U0001F7E9▲ +80.00 ₪ (+1.19%)', text)\n       \
+        \ self.assertNotIn('+0.00 ₪ (+0.00%)', text)\n        self.assertNotIn('День: общего расчёта нет', text)\n\n    def\
+        \ test_aggregate_requires_identical_periods_for_all_holdings(self):\n        histories = {h[0]: [{'date': '2026-09-30',\
         \ 'price': str(Decimal(p) / 2)},\n                            {'date': '2026-10-01', 'price': p}]\n              \
         \       for h, p in zip(portfolio.HOLDINGS, self.prices)}\n        text, _, _ = portfolio.build_report(histories,\
         \ {}, self.now, self.quotes)\n        self.assertIn('День 30.09→01.10: \U0001F7E9▲ +7 000.21 ₪ (+100.00%)', text)\n\
@@ -2900,36 +2901,44 @@ jobs:
         \        with patch.object(portfolio, 'fetch_portfolio_fund', new=AsyncMock(return_value=(biz_history, biz_quote))),\
         \ \\\n             patch.object(portfolio, 'fetch_funder_portfolio', new=AsyncMock(return_value=([], {}))):\n    \
         \        self.assertEqual(await portfolio.fetch_portfolio_position(None, '5103692', None, None, self.now.date()),\n\
-        \                             (biz_history, biz_quote))\n\n    def test_new_bank_screenshot_quantities_cost_and_single_image(self):\n\
-        \        # Latest bank screenshot: Meitav quantity changed to 733.\n        values = ['998.26', '119.98', '379.60',\
-        \ '163.62', '198.93', '189.47', '175.10']\n        previous = ['1003.60', '122.20', '379.11', '162.83', '196.10',\
-        \ '188.53', '178.26']\n        histories, quotes = {}, {}\n        for i, ((fid, _, _), current, prior) in enumerate(zip(portfolio.HOLDINGS,\
-        \ values, previous)):\n            start, end = ('2026-10-16', '2026-10-19') if i in (0, 2, 5) else ('2026-10-14',\
-        \ '2026-10-15')\n            histories[fid] = [{'date': start, 'price': prior}, {'date': end, 'price': current}]\n\
-        \            quotes[fid] = {'price': current, 'date': end}\n        old = {'2026-10-19': {'5103692': {'price': '998.26',\
-        \ 'quantity': '674', 'date': '2026-10-19'}}}\n        view = {}\n        message, current, _ = portfolio.build_report(histories,\
-        \ old, self.now, quotes, presentation=view)\n        self.assertIn('14 426.01 ₪', message)\n        self.assertIn('+375.03\
-        \ ₪ (+2.67%)', message)\n        self.assertIn('7 317.25 ₪', message)\n        self.assertIn('-35.99 ₪ (-0.49%)',\
-        \ message)\n        self.assertEqual(current['5103692']['quantity'], '733')\n        self.assertEqual(current['5103692']['purchase_cost'],\
-        \ '7353.24')\n        self.assertEqual(view['rows'][0]['movement']['delta'], Decimal('-39.1422'))\n        self.assertNotIn('289.50',\
-        \ message)  # Buying units is not a daily return.\n        self.assertIsNone(view['daily'])\n        self.assertNotIn('N/A',\
-        \ message)\n        caption = '\U0001F4BC МОЙ ПОРТФЕЛЬ\\n\\n' + portfolio_caption(view)\n        self.assertLessEqual(message_length(caption),\
-        \ 1024)\n        self.assertNotIn('Подтверждённой докупки по модели нет.', caption)\n        self.assertNotIn('Паи\
-        \ заданы вручную', caption)\nEOF\n\ncat << 'EOF' > modules/fund_sources.py\n\"\"\"Public alternatives for fund discovery;\
-        \ cached identities never become live quotes.\"\"\"\nimport asyncio\nimport csv\nimport io\nimport json\nimport re\n\
-        from datetime import date, datetime, timedelta\n\nimport aiohttp\n\nfrom modules.market import _clean_text, is_access_challenge,\
-        \ parse_optional_float\nfrom modules.portfolio import fetch_portfolio_fund\n\nBIZ_LIST = 'https://www.bizportal.co.il/mutualfunds'\n\
-        MAYA = 'https://maya.tase.co.il/api/v1/funds'\nHISTORY_LIMIT = 120\n\n\ndef fund_id(value):\n    value = str(value\
-        \ or '').lstrip('0')\n    return value if re.fullmatch(r'5\\d{6}', value) else None\n\n\ndef source_date(value):\n\
-        \    for fmt in ('%Y-%m-%d', '%d.%m.%Y', '%d/%m/%Y'):\n        try:\n            return datetime.strptime(str(value)[:10],\
-        \ fmt).date().isoformat()\n        except ValueError:\n            pass\n    return None\n\n\ndef parse_biz_catalog(body):\n\
-        \    rows = json.loads(body)\n    if not isinstance(rows, list):\n        return []\n    result = {}\n    for row\
-        \ in rows:\n        if not isinstance(row, dict):\n            continue\n        fid = fund_id(row.get('a'))\n   \
-        \     # ETF exchange quotes and redemption NAV are different instruments.\n        if not fid or row.get('n') != '@^~'\
-        \ + fid:\n            continue\n        price = parse_optional_float(row.get('d'))\n        daily = parse_optional_float(row.get('f'))\n\
-        \        if not row.get('b') or price is None or price <= 0:\n            continue\n        item = {'fund_id': fid,\
-        \ 'name': _clean_text(row['b']), 'daily': daily,\n                'price': price, 'date': None, 'mtd': parse_optional_float(row.get('g')),\n\
-        \                'source': 'Bizportal'}\n        if fid in result and result[fid] != item:\n            raise ValueError('conflicting\
+        \                             (biz_history, biz_quote))\n\n    def test_december_bank_screenshot_holdings_and_cost_basis(self):\n\
+        \        self.assertEqual(\n            {fid: qty for fid, _, qty in portfolio.HOLDINGS},\n            {'5103692':\
+        \ '763', '5132014': '754', '5132220': '522',\n             '5132303': '193', '5134135': '1322', '5137534': '442',\n\
+        \             '5140983': '251'},\n        )\n        self.assertEqual(\n            dict(portfolio.PURCHASE_BASIS),\n\
+        \            {'5103692': ('763', '7645.57'), '5132014': ('754', '1272.98'),\n             '5132220': ('522', '1082.11'),\
+        \ '5132303': ('193', '797.00'),\n             '5134135': ('1322', '2296.98'), '5137534': ('442', '824.64'),\n    \
+        \         '5140983': ('251', '405.29'), 'NVDA': ('10', '5030.66'),\n             'ANT': ('10', '3269.00')},\n    \
+        \    )\n        self.assertEqual([row[0] for row in portfolio.STOCK_HOLDINGS], ['NVDA', 'ANT'])\n\n    def test_new_bank_screenshot_quantities_cost_and_single_image(self):\n\
+        \        # Regression fixture: current holdings applied to earlier October quote dates.\n        values = ['998.26',\
+        \ '119.98', '379.60', '163.62', '198.93', '189.47', '175.10']\n        previous = ['1003.60', '122.20', '379.11',\
+        \ '162.83', '196.10', '188.53', '178.26']\n        histories, quotes = {}, {}\n        for i, ((fid, _, _), current,\
+        \ prior) in enumerate(zip(portfolio.HOLDINGS, values, previous)):\n            start, end = ('2026-10-16', '2026-10-19')\
+        \ if i in (0, 2, 5) else ('2026-10-14', '2026-10-15')\n            histories[fid] = [{'date': start, 'price': prior},\
+        \ {'date': end, 'price': current}]\n            quotes[fid] = {'price': current, 'date': end}\n        old = {'2026-10-19':\
+        \ {'5103692': {'price': '998.26', 'quantity': '674', 'date': '2026-10-19'}}}\n        view = {}\n        message,\
+        \ current, _ = portfolio.build_report(histories, old, self.now, quotes, presentation=view)\n        self.assertIn('14\
+        \ 725.48 ₪', message)\n        self.assertIn('+400.91 ₪ (+2.80%)', message)\n        self.assertIn('7 616.72 ₪', message)\n\
+        \        self.assertIn('-40.74 ₪ (-0.53%)', message)\n        self.assertEqual(current['5103692']['quantity'], '763')\n\
+        \        self.assertEqual(current['5103692']['purchase_cost'], '7645.57')\n        self.assertEqual(view['rows'][0]['movement']['delta'],\
+        \ Decimal('-40.7442'))\n        self.assertNotIn('289.50', message)  # Buying units is not a daily return.\n     \
+        \   self.assertIsNone(view['daily'])\n        self.assertNotIn('N/A', message)\n        caption = '\U0001F4BC МОЙ\
+        \ ПОРТФЕЛЬ\\n\\n' + portfolio_caption(view)\n        self.assertLessEqual(message_length(caption), 1024)\n       \
+        \ self.assertNotIn('Подтверждённой докупки по модели нет.', caption)\n        self.assertNotIn('Паи заданы вручную',\
+        \ caption)\nEOF\n\ncat << 'EOF' > modules/fund_sources.py\n\"\"\"Public alternatives for fund discovery; cached identities\
+        \ never become live quotes.\"\"\"\nimport asyncio\nimport csv\nimport io\nimport json\nimport re\nfrom datetime import\
+        \ date, datetime, timedelta\n\nimport aiohttp\n\nfrom modules.market import _clean_text, is_access_challenge, parse_optional_float\n\
+        from modules.portfolio import fetch_portfolio_fund\n\nBIZ_LIST = 'https://www.bizportal.co.il/mutualfunds'\nMAYA =\
+        \ 'https://maya.tase.co.il/api/v1/funds'\nHISTORY_LIMIT = 120\n\n\ndef fund_id(value):\n    value = str(value or '').lstrip('0')\n\
+        \    return value if re.fullmatch(r'5\\d{6}', value) else None\n\n\ndef source_date(value):\n    for fmt in ('%Y-%m-%d',\
+        \ '%d.%m.%Y', '%d/%m/%Y'):\n        try:\n            return datetime.strptime(str(value)[:10], fmt).date().isoformat()\n\
+        \        except ValueError:\n            pass\n    return None\n\n\ndef parse_biz_catalog(body):\n    rows = json.loads(body)\n\
+        \    if not isinstance(rows, list):\n        return []\n    result = {}\n    for row in rows:\n        if not isinstance(row,\
+        \ dict):\n            continue\n        fid = fund_id(row.get('a'))\n        # ETF exchange quotes and redemption\
+        \ NAV are different instruments.\n        if not fid or row.get('n') != '@^~' + fid:\n            continue\n     \
+        \   price = parse_optional_float(row.get('d'))\n        daily = parse_optional_float(row.get('f'))\n        if not\
+        \ row.get('b') or price is None or price <= 0:\n            continue\n        item = {'fund_id': fid, 'name': _clean_text(row['b']),\
+        \ 'daily': daily,\n                'price': price, 'date': None, 'mtd': parse_optional_float(row.get('g')),\n    \
+        \            'source': 'Bizportal'}\n        if fid in result and result[fid] != item:\n            raise ValueError('conflicting\
         \ Bizportal identities')\n        result[fid] = item\n    return list(result.values())\n\n\ndef parse_maya_catalog(body,\
         \ today):\n    reader = csv.DictReader(io.StringIO(body.lstrip('\\ufeff')))\n    required = {\"מס' קרן\", 'שם הקרן',\
         \ 'מחיר פדיון', 'תאריך נכונות', 'שינוי יומי %'}\n    if not required <= set(reader.fieldnames or []):\n        return\
