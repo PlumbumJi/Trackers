@@ -1234,64 +1234,67 @@ jobs:
         \   and candidate['volatility'] < own['volatility'] * .9):\n                return [f'\U0001F504 Сравнить {fid} →\
         \ {row[\"fund_id\"]}: восстановление, колебания ниже.',\n                        'Кандидат для замены; состав, налоги\
         \ и результат после продажи требуют проверки.']\n    return []\nEOF\n\ncat << 'EOF' > modules/portfolio.py\nimport\
-        \ asyncio\nimport json\nimport os\nimport re\nfrom datetime import datetime, date\nfrom decimal import Decimal, ROUND_HALF_UP\n\
-        from pathlib import Path\nfrom zoneinfo import ZoneInfo\n\nimport aiohttp\n\nfrom modules.market import (\n    fetch_bizportal_price_history,\
-        \ IL_CONCURRENCY, IL_REQUEST_TIMEOUT,\n    _FundHTML, _clean_text, parse_bizportal_page, is_access_challenge,\n)\n\
-        from modules.telegram_sender import send_to_telegram\nfrom modules.config import BOT_NAME, HEADERS\n\n# Quantities\
-        \ transcribed from the latest supplied portfolio screenshot; update after trades.\n# Israeli fund quotes are in agorot:\
-        \ quantity * quote / 100 = value in ILS.\nHOLDINGS = (\n    ('5103692', 'Meitav Sky', '763'),\n    ('5132014', 'Ayalon\
-        \ Green Israel', '754'),\n    ('5132220', 'More Cloud Cyber', '522'),\n    ('5132303', 'Eylim Banks', '193'),\n  \
-        \  ('5134135', 'MTF Metals & Minerals', '1322'),\n    ('5137534', 'Eylim AI', '442'),\n    ('5140983', 'Ayalon Insurance',\
-        \ '251'),\n)\n# Direct US stock positions from the latest bank screenshot.\n# Cost basis is in ILS: displayed market\
-        \ value minus displayed accumulated P/L.\nSTOCK_HOLDINGS = (\n    ('NVDA', 'NVDA', '10', 'USD', '5030.66'),\n    ('ANT',\
-        \ 'ANT', '10', 'USD', '3269.00'),\n)\n# Acquisition basis inferred from the latest supplied bank screenshot:\n# displayed\
-        \ market value minus displayed accumulated P/L (rounded bank amounts).\n# Update BOTH quantity and basis after any\
-        \ trade; never infer trades from price changes.\nPURCHASE_BASIS = {\n    '5103692': ('763', '7645.57'),\n    '5132014':\
-        \ ('754', '1272.98'),\n    '5132220': ('522', '1082.11'),\n    '5132303': ('193', '797.00'),\n    '5134135': ('1322',\
-        \ '2296.98'),\n    '5137534': ('442', '824.64'),\n    '5140983': ('251', '405.29'),\n    'NVDA': ('10', '5030.66'),\n\
-        \    'ANT': ('10', '3269.00'),\n}\nSTATE = Path('portfolio_snapshots.json')\nTZ = ZoneInfo('Asia/Jerusalem')\nLABELS\
-        \ = {'5103692': 'Meitav Sky', '5132014': 'Ayalon Green', '5132220': 'More Cloud Cyber',\n          '5132303': 'Eylim\
-        \ Banks', '5134135': 'MTF Metals',\n          '5137534': 'Eylim AI', '5140983': 'Ayalon Insurance',\n          'NVDA':\
-        \ 'NVDA', 'ANT': 'ANT'}\n\n\ndef parse_funder_portfolio(body, fund_id, today):\n    \"\"\"Read the dated redemption\
-        \ quote and its own series, never evaluate JS.\"\"\"\n    def payload(name):\n        match = re.search(r'\\bvar\\\
-        s+' + name + r'\\s*=\\s*', body)\n        if not match:\n            return {}\n        try:\n            return json.JSONDecoder().raw_decode(body[match.end():])[0]\n\
-        \        except (ValueError, TypeError):\n            return {}\n    try:\n        records = payload('fundData')['x']\n\
-        \        if len(records) != 1 or str(records[0]['fundNum']) != str(fund_id):\n            return [], {}\n        record\
-        \ = records[0]\n        day = date.fromisoformat(str(record['lastUpdate'])[:10])\n        price = Decimal(str(record['sellPrice']))\n\
-        \        if day > today or not price.is_finite() or price <= 0:\n            return [], {}\n        points = {}\n\
-        \        for row in payload('fundGraphData').get('x', []):\n            d, p = date.fromisoformat(row['c']), Decimal(str(row['p']))\n\
-        \            if d > today or not p.is_finite() or p <= 0:\n                continue\n            if d in points and\
-        \ points[d] != p:\n                return [], {}\n            points[d] = p\n        ordered = sorted(points.items())\n\
-        \        # Quote and graph must refer to the same last publication.\n        if not ordered or ordered[-1] != (day,\
-        \ price):\n            return [], {}\n        daily = Decimal(str(record['1day']))\n        if not daily.is_finite():\n\
-        \            return [], {}\n        history = [{'date': d.isoformat(), 'price': str(p)} for d, p in ordered]\n   \
-        \     return history, {'price': str(price), 'date': day.isoformat(),\n                         'daily': str(daily),\
-        \ 'source': 'Funder'}\n    except (KeyError, TypeError, ValueError, ArithmeticError, AttributeError):\n        return\
-        \ [], {}\n\n\nasync def fetch_funder_portfolio(session, fund_id, limiter, today):\n    url = f'https://www.funder.co.il/fund/{fund_id}'\n\
-        \    try:\n        async with limiter:\n            async with session.get(url, headers=HEADERS) as response:\n  \
-        \              if response.status != 200:\n                    return [], {}\n                body = await response.text()\n\
-        \        return parse_funder_portfolio(body, fund_id, today)\n    except (aiohttp.ClientError, asyncio.TimeoutError):\n\
-        \        return [], {}\n\n\nasync def fetch_portfolio_position(session, fund_id, limiter, denied, today):\n    (history,\
-        \ quote), (verified_history, verified_quote) = await asyncio.gather(\n        fetch_portfolio_fund(session, fund_id,\
-        \ limiter, denied),\n        fetch_funder_portfolio(session, fund_id, limiter, today),\n    )\n    if not verified_quote:\n\
-        \        return history, quote\n    # Funder supplies an explicit quote date and a longer, coherent price series.\n\
-        \    # A newer dated Bizportal quote still takes priority.\n    dated = reconcile_quote_date(quote, valid_points(history\
-        \ + verified_history, today), today)\n    if dated.get('date') and dated['date'] > verified_quote['date']:\n     \
-        \   return history, dated\n    verified_quote['drivers'] = quote.get('drivers', [])\n    if quote:\n        same_price\
-        \ = Decimal(quote['price']) == Decimal(verified_quote['price'])\n        older = bool(dated.get('date') and dated['date']\
-        \ < verified_quote['date'])\n        if not same_price and not older:\n            verified_quote['source_conflict']\
-        \ = True\n        elif same_price:\n            verified_quote['source'] = 'Bizportal + Funder'\n    return verified_history,\
-        \ verified_quote\n\n\ndef parse_portfolio_quote(html, fund_id):\n    # Reuse strict fund identity validation; never\
-        \ pick a fee or buy price.\n    general = parse_bizportal_page(html, fund_id)\n    if not general:\n        return\
-        \ {}\n    root = _FundHTML(html).root\n    for block in root.walk():\n        if block.attrs.get('id') != 'paper_change':\n\
-        \            continue\n        for cube in block.walk():\n            if 'top-area-cube' not in cube.attrs.get('class',\
-        \ '').split():\n                continue\n            labels = [n for n in cube.walk() if 'label' in n.attrs.get('class',\
-        \ '').split()]\n            nums = [n for n in cube.walk() if 'num' in n.attrs.get('class', '').split()]\n       \
-        \     if not labels or not nums or _clean_text(labels[0].text()) != 'מחיר פדיון':\n                continue\n    \
-        \        try:\n                price = Decimal(_clean_text(nums[0].text()).replace(',', '').replace(' ', ''))\n  \
-        \              if not price.is_finite() or price <= 0:\n                    return {}\n            except ArithmeticError:\n\
-        \                return {}\n            day = None\n            if general.get('update_date'):\n                try:\n\
-        \                    day = datetime.strptime(general['update_date'].replace('.', '/'), '%d/%m/%Y').date().isoformat()\n\
+        \ asyncio\nimport csv\nimport json\nimport os\nimport re\nfrom datetime import datetime, date\nfrom decimal import\
+        \ Decimal, ROUND_HALF_UP\nfrom pathlib import Path\nfrom zoneinfo import ZoneInfo\n\nimport aiohttp\n\nfrom modules.market\
+        \ import (\n    fetch_bizportal_price_history, IL_CONCURRENCY, IL_REQUEST_TIMEOUT,\n    _FundHTML, _clean_text, parse_bizportal_page,\
+        \ is_access_challenge,\n)\nfrom modules.telegram_sender import send_to_telegram\nfrom modules.config import BOT_NAME,\
+        \ HEADERS\n\n# Quantities transcribed from the latest supplied portfolio screenshot; update after trades.\n# Israeli\
+        \ fund quotes are in agorot: quantity * quote / 100 = value in ILS.\nHOLDINGS = (\n    ('5103692', 'Meitav Sky', '763'),\n\
+        \    ('5132014', 'Ayalon Green Israel', '754'),\n    ('5132220', 'More Cloud Cyber', '522'),\n    ('5132303', 'Eylim\
+        \ Banks', '193'),\n    ('5134135', 'MTF Metals & Minerals', '1322'),\n    ('5137534', 'Eylim AI', '442'),\n    ('5140983',\
+        \ 'Ayalon Insurance', '251'),\n)\n# Direct US stock positions from the latest bank screenshot.\n# Cost basis is in\
+        \ ILS: displayed market value minus displayed accumulated P/L.\nSTOCK_HOLDINGS = (\n    ('NVDA', 'NVDA', '10', 'USD',\
+        \ '5030.66'),\n    ('ANT', 'ANT', '10', 'USD', '3269.00'),\n)\n# Acquisition basis inferred from the latest supplied\
+        \ bank screenshot:\n# displayed market value minus displayed accumulated P/L (rounded bank amounts).\n# Update BOTH\
+        \ quantity and basis after any trade; never infer trades from price changes.\nPURCHASE_BASIS = {\n    '5103692': ('763',\
+        \ '7645.57'),\n    '5132014': ('754', '1272.98'),\n    '5132220': ('522', '1082.11'),\n    '5132303': ('193', '797.00'),\n\
+        \    '5134135': ('1322', '2296.98'),\n    '5137534': ('442', '824.64'),\n    '5140983': ('251', '405.29'),\n    'NVDA':\
+        \ ('10', '5030.66'),\n    'ANT': ('10', '3269.00'),\n}\n# Bank screenshot reference only. NEVER substitute for a live\
+        \ NAV, total,\n# daily performance or an executable signal.\nBANK_REFERENCE_ILS = {\n    '5103692': '7500.98', '5132014':\
+        \ '961.65',\n    '5132220': '1362.68', '5132303': '693.84',\n    '5134135': '1863.23', '5137534': '737.70',\n    '5140983':\
+        \ '478.96',\n}\nBANK_REFERENCE_DIVIDEND_ILS = Decimal('8.17')\nSTATE = Path('portfolio_snapshots.json')\nTZ = ZoneInfo('Asia/Jerusalem')\n\
+        LABELS = {'5103692': 'Meitav Sky', '5132014': 'Ayalon Green', '5132220': 'More Cloud Cyber',\n          '5132303':\
+        \ 'Eylim Banks', '5134135': 'MTF Metals',\n          '5137534': 'Eylim AI', '5140983': 'Ayalon Insurance',\n     \
+        \     'NVDA': 'NVDA', 'ANT': 'ANT'}\n\n\ndef parse_funder_portfolio(body, fund_id, today):\n    \"\"\"Read the dated\
+        \ redemption quote and its own series, never evaluate JS.\"\"\"\n    def payload(name):\n        match = re.search(r'\\\
+        bvar\\s+' + name + r'\\s*=\\s*', body)\n        if not match:\n            return {}\n        try:\n            return\
+        \ json.JSONDecoder().raw_decode(body[match.end():])[0]\n        except (ValueError, TypeError):\n            return\
+        \ {}\n    try:\n        records = payload('fundData')['x']\n        if len(records) != 1 or str(records[0]['fundNum'])\
+        \ != str(fund_id):\n            return [], {}\n        record = records[0]\n        day = date.fromisoformat(str(record['lastUpdate'])[:10])\n\
+        \        price = Decimal(str(record['sellPrice']))\n        if day > today or not price.is_finite() or price <= 0:\n\
+        \            return [], {}\n        points = {}\n        for row in payload('fundGraphData').get('x', []):\n     \
+        \       d, p = date.fromisoformat(row['c']), Decimal(str(row['p']))\n            if d > today or not p.is_finite()\
+        \ or p <= 0:\n                continue\n            if d in points and points[d] != p:\n                return [],\
+        \ {}\n            points[d] = p\n        ordered = sorted(points.items())\n        # Quote and graph must refer to\
+        \ the same last publication.\n        if not ordered or ordered[-1] != (day, price):\n            return [], {}\n\
+        \        daily = Decimal(str(record['1day']))\n        if not daily.is_finite():\n            return [], {}\n    \
+        \    history = [{'date': d.isoformat(), 'price': str(p)} for d, p in ordered]\n        return history, {'price': str(price),\
+        \ 'date': day.isoformat(),\n                         'daily': str(daily), 'source': 'Funder'}\n    except (KeyError,\
+        \ TypeError, ValueError, ArithmeticError, AttributeError):\n        return [], {}\n\n\nasync def fetch_funder_portfolio(session,\
+        \ fund_id, limiter, today):\n    url = f'https://www.funder.co.il/fund/{fund_id}'\n    try:\n        async with limiter:\n\
+        \            async with session.get(url, headers=HEADERS) as response:\n                if response.status != 200:\n\
+        \                    return [], {}\n                body = await response.text()\n        return parse_funder_portfolio(body,\
+        \ fund_id, today)\n    except (aiohttp.ClientError, asyncio.TimeoutError):\n        return [], {}\n\n\nasync def fetch_portfolio_position(session,\
+        \ fund_id, limiter, denied, today):\n    (history, quote), (verified_history, verified_quote) = await asyncio.gather(\n\
+        \        fetch_portfolio_fund(session, fund_id, limiter, denied),\n        fetch_funder_portfolio(session, fund_id,\
+        \ limiter, today),\n    )\n    if not verified_quote:\n        return history, quote\n    # Funder supplies an explicit\
+        \ quote date and a longer, coherent price series.\n    # A newer dated Bizportal quote still takes priority.\n   \
+        \ dated = reconcile_quote_date(quote, valid_points(history + verified_history, today), today)\n    if dated.get('date')\
+        \ and dated['date'] > verified_quote['date']:\n        return history, dated\n    verified_quote['drivers'] = quote.get('drivers',\
+        \ [])\n    if quote:\n        same_price = Decimal(quote['price']) == Decimal(verified_quote['price'])\n        older\
+        \ = bool(dated.get('date') and dated['date'] < verified_quote['date'])\n        if not same_price and not older:\n\
+        \            verified_quote['source_conflict'] = True\n        elif same_price:\n            verified_quote['source']\
+        \ = 'Bizportal + Funder'\n    return verified_history, verified_quote\n\n\ndef parse_portfolio_quote(html, fund_id):\n\
+        \    # Reuse strict fund identity validation; never pick a fee or buy price.\n    general = parse_bizportal_page(html,\
+        \ fund_id)\n    if not general:\n        return {}\n    root = _FundHTML(html).root\n    for block in root.walk():\n\
+        \        if block.attrs.get('id') != 'paper_change':\n            continue\n        for cube in block.walk():\n  \
+        \          if 'top-area-cube' not in cube.attrs.get('class', '').split():\n                continue\n            labels\
+        \ = [n for n in cube.walk() if 'label' in n.attrs.get('class', '').split()]\n            nums = [n for n in cube.walk()\
+        \ if 'num' in n.attrs.get('class', '').split()]\n            if not labels or not nums or _clean_text(labels[0].text())\
+        \ != 'מחיר פדיון':\n                continue\n            try:\n                price = Decimal(_clean_text(nums[0].text()).replace(',',\
+        \ '').replace(' ', ''))\n                if not price.is_finite() or price <= 0:\n                    return {}\n\
+        \            except ArithmeticError:\n                return {}\n            day = None\n            if general.get('update_date'):\n\
+        \                try:\n                    day = datetime.strptime(general['update_date'].replace('.', '/'), '%d/%m/%Y').date().isoformat()\n\
         \                except ValueError:\n                    pass\n            return {'price': str(price), 'date': day,\
         \ 'daily': general.get('daily')}\n    return {}\n\n\nasync def fetch_portfolio_fund(session, fund_id, limiter, denied,\
         \ *, history_pages=12):\n    quote = {}\n    # Visiting the page also initializes the ordinary site's session before\
@@ -1305,39 +1308,80 @@ jobs:
         \ import holdings_from_page\n                    quote['drivers'] = holdings_from_page(body)\n                   \
         \ break\n        except (aiohttp.ClientError, asyncio.TimeoutError) as error:\n            print(f'Portfolio page\
         \ {fund_id}: {type(error).__name__}')\n    history = await fetch_bizportal_price_history(session, fund_id, limiter,\
-        \ denied, max_pages=history_pages)\n    return history, quote\n\n\ndef money(value, signed=False):\n    value = Decimal(value).quantize(Decimal('0.01'),\
-        \ rounding=ROUND_HALF_UP)\n    if value == 0:\n        value = abs(value)\n    return format(value, '+,.2f' if signed\
-        \ else ',.2f').replace(',', ' ')\n\n\ndef valid_points(history, today):\n    points = {}\n    for row in history:\n\
-        \        try:\n            day = date.fromisoformat(row['date'])\n            price = Decimal(str(row['price']))\n\
-        \            if day <= today and price.is_finite() and price > 0:\n                points[day.isoformat()] = str(price)\n\
-        \        except (ValueError, KeyError, TypeError, ArithmeticError):\n            continue\n    return sorted(points.items())\n\
-        \n\ndef signed_result(delta, base):\n    marker = '\U0001F7E9▲' if delta > 0 else '\U0001F7E5▼' if delta < 0 else\
-        \ '⬜•'\n    return f'{marker} {money(delta, True)} ₪ ({money(delta / base * 100, True)}%)'\n\n\ndef reconcile_quote_date(quote,\
-        \ points, today):\n    \"\"\"Date an undated page only by a unique recent price AND return match.\"\"\"\n    if not\
-        \ quote or quote.get('date') or len(points) < 2:\n        return quote\n    try:\n        price, daily = Decimal(str(quote['price'])),\
-        \ Decimal(str(quote['daily']))\n        if not price.is_finite() or not daily.is_finite():\n            return quote\n\
-        \    except (KeyError, ValueError, ArithmeticError):\n        return quote\n    matches = []\n    for (prior_day,\
-        \ prior_price), (day, value) in zip(points, points[1:]):\n        age = (today - date.fromisoformat(day)).days\n \
-        \       gap = (date.fromisoformat(day) - date.fromisoformat(prior_day)).days\n        if not (0 <= age <= 7 and 0\
-        \ < gap <= 7) or Decimal(value) != price:\n            continue\n        change = (price / Decimal(prior_price) -\
-        \ 1) * 100\n        if abs(change - daily) <= Decimal('0.10'):\n            matches.append(day)\n    if len(matches)\
-        \ == 1:\n        return dict(quote, date=matches[0], date_source='history_match')\n    return quote\n\n\ndef daily_result(points,\
-        \ price_day, price, quantity, quote):\n    \"\"\"Use two source observations, never the previous bot snapshot.\"\"\
-        \"\n    if not price_day or len(points) < 2:\n        return None\n    if points[-1][0] != price_day or Decimal(points[-1][1])\
-        \ != price:\n        return None\n    old_day, old_price = points[-2]\n    # A long gap is not called a daily move;\
-        \ no extrapolation from missing NAVs.\n    if not 0 < (date.fromisoformat(price_day) - date.fromisoformat(old_day)).days\
-        \ <= 7:\n        return None\n    old_price = Decimal(old_price)\n    pct = (price / old_price - 1) * 100\n    # When\
-        \ supplied for the same date, the source's daily return must agree.\n    if quote.get('date') == price_day and quote.get('daily')\
-        \ is not None:\n        published_pct = Decimal(str(quote['daily']))\n        if not published_pct.is_finite() or\
-        \ abs(pct - published_pct) > Decimal('0.10'):\n            return None\n    base = quantity * old_price / 100\n  \
-        \  return {'delta': quantity * (price - old_price) / 100, 'base': base,\n            'start': old_day, 'end': price_day}\n\
-        \n\ndef portfolio_briefing(rows, risk, total, total_day):\n    lines = ['<b>Коротко</b>']\n    if total_day:\n   \
-        \     lines.append('День портфеля: ' + signed_result(total_day['delta'], total_day['base']))\n    else:\n        valued\
-        \ = sum(row.get('value') is not None for row in rows)\n        lines.append(f'Обновлены цены {valued}/{len(HOLDINGS)\
-        \ + len(STOCK_HOLDINGS)} позиций')\n\n    if risk.get('concentrated'):\n        largest = LABELS.get(risk.get('largest'),\
-        \ risk.get('largest'))\n        share = risk.get('largest_value', 0) / float(total) * 100 if total else 0\n      \
-        \  lines.append(f'Главный риск: концентрация {largest} {share:.1f}% портфеля')\n    return lines\n\n\nasync def fetch_yahoo_chart(session,\
-        \ ticker, *, range_='10d', interval='1d'):\n    url = f'https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range={range_}&interval={interval}'\n\
+        \ denied, max_pages=history_pages)\n    return history, quote\n\n\n\nasync def fetch_maya_portfolio_positions(session,\
+        \ fund_ids, today):\n    \"\"\"Independent MAYA quotes for held funds, with an explicit NAV date.\n\n    Dated catalog\
+        \ quotes can value a holding even when 6-month history is\n    temporarily unavailable. Such a quote never produces\
+        \ an entry signal.\n    \"\"\"\n    from datetime import timedelta\n    from modules.fund_sources import MAYA, parse_maya_catalog,\
+        \ parse_maya_history\n    ids = {str(fid) for fid in fund_ids}\n    results = {}\n    headers = {'Accept-Language':\
+        \ 'he-IL',\n               'Origin': 'https://maya.tase.co.il',\n               'Referer': 'https://maya.tase.co.il/'}\n\
+        \    try:\n        async with session.post(MAYA + '/mutual/file', json={}, headers=headers,\n                    \
+        \            timeout=aiohttp.ClientTimeout(total=18)) as response:\n            status, body = response.status, await\
+        \ response.text(errors='ignore')\n        if status != 200 or is_access_challenge(body):\n            print(f'::warning::Portfolio\
+        \ MAYA catalog HTTP {status}; using secondary sources')\n            return results\n        catalog = {row['fund_id']:\
+        \ row for row in parse_maya_catalog(body, today)\n                   if row['fund_id'] in ids}\n        print(f'Portfolio\
+        \ MAYA catalog: {len(catalog)}/{len(ids)} held funds with dated NAV')\n    except (aiohttp.ClientError, asyncio.TimeoutError,\
+        \ ValueError, TypeError, csv.Error) as error:\n        print(f'::warning::Portfolio MAYA catalog: {type(error).__name__}')\n\
+        \        return results\n    gate = asyncio.Semaphore(2)\n    async def one(fid, record):\n        try:\n        \
+        \    recorded_day = date.fromisoformat(record['date'])\n            # Never present very old snapshots as current\
+        \ portfolio values.\n            if not 0 <= (today - recorded_day).days <= 14:\n                print(f'::warning::Portfolio\
+        \ MAYA {fid} old NAV: {recorded_day}')\n                return fid, ([], {})\n            quote = {'price': str(record['price']),\
+        \ 'date': record['date'],\n                     'daily': record.get('daily'), 'source': 'MAYA'}\n            history\
+        \ = []\n            # Fetch series opportunistically; the catalog's dated quote remains\n            # usable for\
+        \ valuation if its own history endpoint fails.\n            seen = {}\n            for page in range(1, 4):\n    \
+        \            payload = {'period': 4,\n                           'fromDate': (today - timedelta(days=420)).isoformat(),\n\
+        \                           'toDate': today.isoformat(), 'pageSize': 200,\n                           'pageNumber':\
+        \ page}\n                async with gate:\n                    async with session.post(\n                        f'{MAYA}/mutual/{fid}/history/file',\
+        \ json=payload,\n                        headers=headers, timeout=aiohttp.ClientTimeout(total=18)\n              \
+        \      ) as response:\n                        if response.status != 200:\n                            break\n   \
+        \                     body = await response.text(errors='ignore')\n                rows = parse_maya_history(body,\
+        \ fid, today)\n                if not rows:\n                    break\n                for item in rows:\n      \
+        \              day, raw = item['date'], str(item['price'])\n                    if day in seen and seen[day] != raw:\n\
+        \                        print(f'::warning::Portfolio MAYA {fid} conflicting NAV on {day}')\n                    \
+        \    return fid, ([], {})\n                    seen[day] = raw\n                if len(rows) < 200:\n            \
+        \        break\n            if seen:\n                # A price/date mismatch means identity or source ambiguity.\n\
+        \                if quote['date'] in seen and abs(\n                    Decimal(seen[quote['date']]) - Decimal(quote['price'])\n\
+        \                ) > Decimal('0.011'):\n                    print(f'::warning::Portfolio MAYA {fid} catalog/history\
+        \ price conflict')\n                    return fid, ([], {})\n                seen[quote['date']] = quote['price']\n\
+        \                history = [{'date': d, 'price': v} for d, v in sorted(seen.items())\n                           if\
+        \ d <= quote['date']]\n            print(f'Portfolio MAYA {fid}: NAV={quote[\"price\"]} date={quote[\"date\"]}, history={len(history)}')\n\
+        \            return fid, (history, quote)\n        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError,\n\
+        \                TypeError, ArithmeticError, KeyError, csv.Error) as error:\n            print(f'::warning::Portfolio\
+        \ MAYA {fid}: {type(error).__name__}')\n            # A validated catalog quote remains useful if history parsing\
+        \ fails.\n            return fid, ([], {'price': str(record['price']), 'date': record['date'],\n                 \
+        \             'daily': None, 'source': 'MAYA'})\n    return dict(await asyncio.gather(*(one(fid, record)\n       \
+        \                                for fid, record in catalog.items())))\n\ndef money(value, signed=False):\n    value\
+        \ = Decimal(value).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)\n    if value == 0:\n        value = abs(value)\n\
+        \    return format(value, '+,.2f' if signed else ',.2f').replace(',', ' ')\n\n\ndef valid_points(history, today):\n\
+        \    points = {}\n    for row in history:\n        try:\n            day = date.fromisoformat(row['date'])\n     \
+        \       price = Decimal(str(row['price']))\n            if day <= today and price.is_finite() and price > 0:\n   \
+        \             points[day.isoformat()] = str(price)\n        except (ValueError, KeyError, TypeError, ArithmeticError):\n\
+        \            continue\n    return sorted(points.items())\n\n\ndef signed_result(delta, base):\n    marker = '\U0001F7E9\
+        ▲' if delta > 0 else '\U0001F7E5▼' if delta < 0 else '⬜•'\n    return f'{marker} {money(delta, True)} ₪ ({money(delta\
+        \ / base * 100, True)}%)'\n\n\ndef reconcile_quote_date(quote, points, today):\n    \"\"\"Date an undated page only\
+        \ by a unique recent price AND return match.\"\"\"\n    if not quote or quote.get('date') or len(points) < 2:\n  \
+        \      return quote\n    try:\n        price, daily = Decimal(str(quote['price'])), Decimal(str(quote['daily']))\n\
+        \        if not price.is_finite() or not daily.is_finite():\n            return quote\n    except (KeyError, ValueError,\
+        \ ArithmeticError):\n        return quote\n    matches = []\n    for (prior_day, prior_price), (day, value) in zip(points,\
+        \ points[1:]):\n        age = (today - date.fromisoformat(day)).days\n        gap = (date.fromisoformat(day) - date.fromisoformat(prior_day)).days\n\
+        \        if not (0 <= age <= 7 and 0 < gap <= 7) or Decimal(value) != price:\n            continue\n        change\
+        \ = (price / Decimal(prior_price) - 1) * 100\n        if abs(change - daily) <= Decimal('0.10'):\n            matches.append(day)\n\
+        \    if len(matches) == 1:\n        return dict(quote, date=matches[0], date_source='history_match')\n    return quote\n\
+        \n\ndef daily_result(points, price_day, price, quantity, quote):\n    \"\"\"Use two source observations, never the\
+        \ previous bot snapshot.\"\"\"\n    if not price_day or len(points) < 2:\n        return None\n    if points[-1][0]\
+        \ != price_day or Decimal(points[-1][1]) != price:\n        return None\n    old_day, old_price = points[-2]\n   \
+        \ # A long gap is not called a daily move; no extrapolation from missing NAVs.\n    if not 0 < (date.fromisoformat(price_day)\
+        \ - date.fromisoformat(old_day)).days <= 7:\n        return None\n    old_price = Decimal(old_price)\n    pct = (price\
+        \ / old_price - 1) * 100\n    # When supplied for the same date, the source's daily return must agree.\n    if quote.get('date')\
+        \ == price_day and quote.get('daily') is not None:\n        published_pct = Decimal(str(quote['daily']))\n       \
+        \ if not published_pct.is_finite() or abs(pct - published_pct) > Decimal('0.10'):\n            return None\n    base\
+        \ = quantity * old_price / 100\n    return {'delta': quantity * (price - old_price) / 100, 'base': base,\n       \
+        \     'start': old_day, 'end': price_day}\n\n\ndef portfolio_briefing(rows, risk, total, total_day):\n    lines =\
+        \ ['<b>Коротко</b>']\n    if total_day:\n        lines.append('День портфеля: ' + signed_result(total_day['delta'],\
+        \ total_day['base']))\n    else:\n        valued = sum(row.get('value') is not None for row in rows)\n        lines.append(f'Обновлены\
+        \ цены {valued}/{len(HOLDINGS) + len(STOCK_HOLDINGS)} позиций')\n\n    if risk.get('concentrated'):\n        largest\
+        \ = LABELS.get(risk.get('largest'), risk.get('largest'))\n        share = risk.get('largest_value', 0) / float(total)\
+        \ * 100 if total else 0\n        lines.append(f'Главный риск: концентрация {largest} {share:.1f}% портфеля')\n   \
+        \ return lines\n\n\nasync def fetch_yahoo_chart(session, ticker, *, range_='10d', interval='1d'):\n    url = f'https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range={range_}&interval={interval}'\n\
         \    try:\n        async with session.get(url, headers=HEADERS) as response:\n            if response.status != 200:\n\
         \                print(f'Yahoo {ticker}: HTTP {response.status}')\n                return []\n            data = await\
         \ response.json()\n        results = data.get('chart', {}).get('result') or []\n        if not results:\n        \
@@ -1373,33 +1417,36 @@ jobs:
         \ = pnl_total = Decimal(0)\n    cost_count = 0\n    for fund_id, name, qty in HOLDINGS:\n        quantity = Decimal(qty)\n\
         \        points = valid_points(histories.get(fund_id, []), today)\n        quote = reconcile_quote_date(quotes.get(fund_id)\
         \ or {}, points, today)\n        row = {'id': fund_id, 'name': LABELS.get(fund_id, name), 'icon': ICONS.get(fund_id,\
-        \ '\U0001F4CA'),\n               'quantity': qty, 'value': None, 'decision': 'Цена пока недоступна'}\n        rows.append(row)\n\
-        \        if not points and not quote:\n            continue\n        use_page = bool(quote) and (\n            not\
-        \ points or (quote.get('date') and quote['date'] >= points[-1][0])\n            or (not quote.get('date') and Decimal(quote['price'])\
-        \ != Decimal(points[-1][1]))\n        )\n        price_day, raw_price = (quote.get('date'), quote['price']) if use_page\
-        \ else points[-1]\n        old = previous.get(fund_id, {})\n        if price_day and (price_day > today.isoformat()\
-        \ or\n                          (old.get('date') and price_day < old['date'])):\n            row['decision'] = 'Источник\
-        \ вернул более старые данные'\n            continue\n        price = Decimal(raw_price)\n        value = quantity\
-        \ * price / 100\n        total += value\n        position_values[fund_id] = float(value)\n        current_snapshot[fund_id]\
-        \ = {'date': price_day, 'price': str(price), 'quantity': qty}\n        row.update(price=price, date=price_day, value=value,\
-        \ source=quote.get('source', 'Bizportal'),\n                   source_conflict=bool(quote.get('source_conflict')))\n\
-        \        basis = PURCHASE_BASIS.get(fund_id)\n        if basis and Decimal(basis[0]) == quantity and Decimal(basis[1])\
-        \ > 0:\n            cost = Decimal(basis[1])\n            pnl = value - cost\n            cost_total += cost\n   \
-        \         pnl_total += pnl\n            cost_count += 1\n            current_snapshot[fund_id]['purchase_cost'] =\
-        \ str(cost)\n            row.update(cost=cost, pnl=pnl, pnl_pct=pnl / cost * 100)\n        movement = daily_result(points,\
-        \ price_day, price, quantity, quote)\n        if quote.get('source_conflict'):\n            movement = None\n    \
-        \    row['movement'] = movement\n        if movement:\n            daily_moves.append(movement)\n        analysis\
-        \ = assess(histories.get(fund_id, []), now, price, price_day, contexts.get(fund_id))\n        if quote.get('source_conflict'):\n\
-        \            analysis = {'status': 'missing', 'line': 'Источники расходятся: сигнал отложен'}\n        elif not movement:\n\
-        \            analysis = {'status': 'missing', 'line': 'Изменение цены пока не подтверждено'}\n        analyses[fund_id]\
-        \ = analysis\n        row['analysis'] = analysis\n\n    for ticker, name, qty, currency, basis_ils in STOCK_HOLDINGS:\n\
-        \        quantity = Decimal(qty)\n        points = valid_points(histories.get(ticker, []), today)\n        quote =\
-        \ quotes.get(ticker) or {}\n        row = {'id': ticker, 'name': LABELS.get(ticker, name), 'icon': 'N',\n        \
-        \       'quantity': qty, 'value': None, 'decision': 'Цена акции пока недоступна'}\n        rows.append(row)\n    \
-        \    if not points and not quote:\n            continue\n        price_day, raw_price = (quote.get('date'), quote['price'])\
-        \ if quote else points[-1]\n        price = Decimal(raw_price)\n        value = quantity * price\n        total +=\
-        \ value\n        position_values[ticker] = float(value)\n        current_snapshot[ticker] = {\n            'date':\
-        \ price_day, 'price': str(price * 100), 'quantity': qty,\n            'purchase_cost': str(Decimal(basis_ils)),\n\
+        \ '\U0001F4CA'),\n               'quantity': qty, 'value': None, 'decision': 'Цена пока недоступна',\n           \
+        \    'bank_reference': Decimal(BANK_REFERENCE_ILS[fund_id])}\n        rows.append(row)\n        if not points and\
+        \ not quote:\n            continue\n        use_page = bool(quote) and (\n            not points or (quote.get('date')\
+        \ and quote['date'] >= points[-1][0])\n            or (not quote.get('date') and Decimal(quote['price']) != Decimal(points[-1][1]))\n\
+        \        )\n        price_day, raw_price = (quote.get('date'), quote['price']) if use_page else points[-1]\n     \
+        \   old = previous.get(fund_id, {})\n        if price_day and (price_day > today.isoformat() or\n                \
+        \          (old.get('date') and price_day < old['date'])):\n            row['decision'] = 'Источник вернул более старые\
+        \ данные'\n            continue\n        price = Decimal(raw_price)\n        value = quantity * price / 100\n    \
+        \    total += value\n        position_values[fund_id] = float(value)\n        current_snapshot[fund_id] = {'date':\
+        \ price_day, 'price': str(price), 'quantity': qty}\n        row.update(price=price, date=price_day, value=value, source=quote.get('source',\
+        \ 'Bizportal'),\n                   source_conflict=bool(quote.get('source_conflict')))\n        basis = PURCHASE_BASIS.get(fund_id)\n\
+        \        if basis and Decimal(basis[0]) == quantity and Decimal(basis[1]) > 0:\n            cost = Decimal(basis[1])\n\
+        \            pnl = value - cost\n            cost_total += cost\n            pnl_total += pnl\n            cost_count\
+        \ += 1\n            current_snapshot[fund_id]['purchase_cost'] = str(cost)\n            row.update(cost=cost, pnl=pnl,\
+        \ pnl_pct=pnl / cost * 100)\n        movement = daily_result(points, price_day, price, quantity, quote)\n        if\
+        \ quote.get('source_conflict'):\n            movement = None\n        row['movement'] = movement\n        if movement:\n\
+        \            daily_moves.append(movement)\n        analysis = assess(histories.get(fund_id, []), now, price, price_day,\
+        \ contexts.get(fund_id))\n        # A lone NAV quote is enough for a dated valuation, but not enough\n        # to\
+        \ infer momentum, drawdown or a safe entry point.\n        if len(points) < 15 or (price_day and (today - date.fromisoformat(price_day)).days\
+        \ > 2):\n            analysis = {'status': 'missing', 'line': 'NAV не подходит для текущего сигнала'}\n        if\
+        \ quote.get('source_conflict'):\n            analysis = {'status': 'missing', 'line': 'Источники расходятся: сигнал\
+        \ отложен'}\n        elif not movement:\n            analysis = {'status': 'missing', 'line': 'Изменение цены пока\
+        \ не подтверждено'}\n        analyses[fund_id] = analysis\n        row['analysis'] = analysis\n\n    for ticker, name,\
+        \ qty, currency, basis_ils in STOCK_HOLDINGS:\n        quantity = Decimal(qty)\n        points = valid_points(histories.get(ticker,\
+        \ []), today)\n        quote = quotes.get(ticker) or {}\n        row = {'id': ticker, 'name': LABELS.get(ticker, name),\
+        \ 'icon': 'N',\n               'quantity': qty, 'value': None, 'decision': 'Цена акции пока недоступна'}\n       \
+        \ rows.append(row)\n        if not points and not quote:\n            continue\n        price_day, raw_price = (quote.get('date'),\
+        \ quote['price']) if quote else points[-1]\n        price = Decimal(raw_price)\n        value = quantity * price\n\
+        \        total += value\n        position_values[ticker] = float(value)\n        current_snapshot[ticker] = {\n  \
+        \          'date': price_day, 'price': str(price * 100), 'quantity': qty,\n            'purchase_cost': str(Decimal(basis_ils)),\n\
         \        }\n        row.update(price=price, date=price_day, value=value, source=quote.get('source', 'Yahoo'),\n  \
         \                 asset_type='stock', cost=Decimal(basis_ils))\n        pnl = value - Decimal(basis_ils)\n       \
         \ cost_total += Decimal(basis_ils)\n        pnl_total += pnl\n        cost_count += 1\n        row.update(pnl=pnl,\
@@ -1417,17 +1464,22 @@ jobs:
         \ == total_positions and len(periods) == 1:\n        first, last = next(iter(periods))\n        total_day = {'start':\
         \ first, 'end': last, 'delta': sum(m['delta'] for m in daily_moves),\n                     'base': sum(m['base'] for\
         \ m in daily_moves)}\n        lines.append(f'День {date.fromisoformat(first):%d.%m}→{date.fromisoformat(last):%d.%m}:\
-        \ '\n                     + signed_result(total_day['delta'], total_day['base']))\n\n    risk = risk_summary(current_snapshot,\
-        \ snapshots, now)\n    active_risk = sum(float(s.get('risk_budget_pct', RISK_PER_IDEA * 100)) / 100\n            \
-        \          for s in journal.get('signals', [])\n                      if s.get('kind') == 'entry' and s.get('state')\
-        \ == 'open')\n    plans = {}\n    for row in rows:\n        fid = row['id']\n        card = [f'{row[\"icon\"]} <b>{escape(row[\"\
-        name\"])}</b> · <code>{fid}</code>']\n        if row['value'] is None:\n            lines.extend(['', *card, row['decision']\
-        \ + ' · в итог не включён'])\n            continue\n        day = date.fromisoformat(row['date']).strftime('%d.%m')\
-        \ if row.get('date') else 'дата не указана'\n        if row.get('asset_type') == 'stock':\n            card.append(f'<b>{money(row[\"\
-        value\"])} ₪</b> · {row[\"quantity\"]} акций × {money(row[\"price\"])} ₪')\n        else:\n            card.append(f'<b>{money(row[\"\
-        value\"])} ₪</b> · {row[\"quantity\"]} паёв × {money(row[\"price\"])} аг.')\n        if 'pnl' in row:\n          \
-        \  card.append('С покупки ' + signed_result(row['pnl'], row['cost']))\n        else:\n            card.append('С покупки:\
-        \ обнови базу покупки')\n        movement = row.get('movement')\n        if movement:\n            prior = date.fromisoformat(movement['start']).strftime('%d.%m')\n\
+        \ '\n                     + signed_result(total_day['delta'], total_day['base']))\n\n    # Source NAV dates can differ\
+        \ from US stock closes. Label the total as\n    # mixed-date valuation rather than a synchronized market snapshot.\n\
+        \    source_dates = {snapshot.get('date') for snapshot in current_snapshot.values()\n                    if snapshot.get('date')}\n\
+        \    risk = risk_summary(current_snapshot, snapshots, now)\n    active_risk = sum(float(s.get('risk_budget_pct', RISK_PER_IDEA\
+        \ * 100)) / 100\n                      for s in journal.get('signals', [])\n                      if s.get('kind')\
+        \ == 'entry' and s.get('state') == 'open')\n    plans = {}\n    for row in rows:\n        fid = row['id']\n      \
+        \  card = [f'{row[\"icon\"]} <b>{escape(row[\"name\"])}</b> · <code>{fid}</code>']\n        if row['value'] is None:\n\
+        \            explanation = row['decision'] + ' · в итог не включён'\n            if row.get('bank_reference') is not\
+        \ None:\n                explanation += ('; снимок банка: ' + money(row['bank_reference'])\n                     \
+        \           + ' ₪ (историческая оценка)')\n            lines.extend(['', *card, explanation])\n            continue\n\
+        \        day = date.fromisoformat(row['date']).strftime('%d.%m') if row.get('date') else 'дата не указана'\n     \
+        \   if row.get('asset_type') == 'stock':\n            card.append(f'<b>{money(row[\"value\"])} ₪</b> · {row[\"quantity\"\
+        ]} акций × {money(row[\"price\"])} ₪')\n        else:\n            card.append(f'<b>{money(row[\"value\"])} ₪</b>\
+        \ · {row[\"quantity\"]} паёв × {money(row[\"price\"])} аг.')\n        if 'pnl' in row:\n            card.append('С\
+        \ покупки ' + signed_result(row['pnl'], row['cost']))\n        else:\n            card.append('С покупки: обнови базу\
+        \ покупки')\n        movement = row.get('movement')\n        if movement:\n            prior = date.fromisoformat(movement['start']).strftime('%d.%m')\n\
         \            card.append(f'День {prior}→{day}: ' + signed_result(movement['delta'], movement['base']))\n        else:\n\
         \            card.append(f'Цена {day} · дневное изменение не подтверждено')\n        analysis = analyses[fid]\n  \
         \      status = analysis['status']\n        if row.get('asset_type') == 'stock':\n            plan = {'allowed': False}\n\
@@ -1444,10 +1496,14 @@ jobs:
         \ нужны свежие данные'\n                if row.get('source_conflict'):\n                    decision = 'Источники\
         \ расходятся; сигнал отложен'\n        row['decision'], row['status'] = decision, status\n        lines.extend(['',\
         \ *card])\n    journal = update_journal(journal, analyses, plans, current_snapshot, now)\n    notes = comparison_lines(analyses,\
-        \ now)\n    if risk.get('breached'):\n        notes.append('⚠️ Докупки заблокированы · данные неполные или просадка\
-        \ достигла 10%')\n    elif risk.get('concentrated'):\n        notes.append(f'⚠️ {LABELS.get(risk[\"largest\"], risk[\"\
-        largest\"])}: '\n                     f'{risk[\"largest_value\"] / float(total) * 100:.1f}% портфеля')\n    if any(s.get('kind')\
-        \ == 'entry' for s in journal.get('signals', [])):\n        notes.append(journal_summary(journal).replace('\U0001F4D2\
+        \ now)\n    if len(source_dates) > 1:\n        notes.insert(0, '⚠️ Оценка по последним опубликованным ценам разных\
+        \ дат; не банковский баланс.')\n    if valued < total_positions:\n        notes.insert(0, '⚠️ Недоступные фонды: их\
+        \ последняя банковская оценка показана справочно, в итог не включена.')\n    if any(row.get('date') and (today - date.fromisoformat(row['date'])).days\
+        \ > 2\n           for row in rows if row.get('value') is not None):\n        notes.insert(0, '⚠️ Есть NAV старше двух\
+        \ дней: суммы ориентировочные, сигналы отложены.')\n    if risk.get('breached'):\n        notes.append('⚠️ Докупки\
+        \ заблокированы · данные неполные или просадка достигла 10%')\n    elif risk.get('concentrated'):\n        notes.append(f'⚠️\
+        \ {LABELS.get(risk[\"largest\"], risk[\"largest\"])}: '\n                     f'{risk[\"largest_value\"] / float(total)\
+        \ * 100:.1f}% портфеля')\n    if any(s.get('kind') == 'entry' for s in journal.get('signals', [])):\n        notes.append(journal_summary(journal).replace('\U0001F4D2\
         \ Журнал:', '\U0001F4D2 Модель, не сделки:'))\n    if total_day is None and daily_moves:\n        notes.append('Даты\
         \ цен различаются: общий дневной итог не складывается.'\n                     if len(periods) > 1 else 'Дневное изменение\
         \ подтверждено не по всем фондам.')\n    lines.extend(['', *portfolio_briefing(rows, risk, total, total_day)])\n \
@@ -1466,33 +1522,38 @@ jobs:
         \ ValueError('invalid baseline price')\n    except (OSError, ValueError, TypeError, KeyError, ArithmeticError, AttributeError):\n\
         \        snapshots = {}\n    from modules.portfolio_insights import load_journal, JOURNAL_FILE\n    journal = load_journal()\n\
         \    limiter, denied = asyncio.Semaphore(IL_CONCURRENCY), asyncio.Event()\n    timeout = aiohttp.ClientTimeout(total=IL_REQUEST_TIMEOUT)\n\
-        \    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:\n        values = await asyncio.gather(*[\n\
-        \            fetch_portfolio_position(session, fid, limiter, denied, now.date())\n            for fid, _, _ in HOLDINGS\n\
-        \        ])\n        stock_values = await asyncio.gather(*[\n            fetch_stock_position(session, ticker, currency,\
-        \ now.date())\n            for ticker, _, _, currency, _ in STOCK_HOLDINGS\n        ])\n    histories = {holding[0]:\
-        \ result[0] for holding, result in zip(HOLDINGS, values)}\n    quotes = {holding[0]: result[1] for holding, result\
-        \ in zip(HOLDINGS, values)}\n    histories.update({holding[0]: result[0] for holding, result in zip(STOCK_HOLDINGS,\
-        \ stock_values)})\n    quotes.update({holding[0]: result[1] for holding, result in zip(STOCK_HOLDINGS, stock_values)})\n\
-        \    from modules.portfolio_insights import collect_context\n    async with aiohttp.ClientSession(timeout=timeout,\
-        \ trust_env=True) as session:\n        try:\n            contexts = await collect_context(session, quotes, now)\n\
-        \        except Exception as error:\n            print(f'Portfolio context unavailable: {type(error).__name__}')\n\
-        \            contexts = {}\n    presentation = {}\n    message, current, journal = build_report(\n        histories,\
-        \ snapshots, now, quotes, contexts, journal, presentation\n    )\n    from modules.portfolio_card import render_portfolio_card,\
-        \ portfolio_caption\n    from modules.telegram_sender import send_chart_photos\n    caption = portfolio_caption(presentation)\
-        \ if current else ''\n    supplement = ''\n    if caption_builder:\n        caption, supplement = await caption_builder(caption)\n\
-        \    if supplement:\n        message = message.removesuffix(BOT_NAME).rstrip() + '\\n\\n' + supplement + '\\n\\n'\
-        \ + BOT_NAME\n    if dry_run:\n        print(message)\n        return\n    png = None\n    if current:\n        try:\n\
-        \            png = render_portfolio_card(presentation)\n        except Exception as error:\n            print(f'Portfolio\
-        \ image unavailable: {type(error).__name__}; using text')\n    if png is not None:\n        await send_chart_photos([(png,\
-        \ caption), *(extra_images or [])], title='\U0001F4BC МОЙ ПОРТФЕЛЬ',\n                                chat_id=destination,\
-        \ parse_mode='HTML')\n    else:\n        await send_to_telegram(message, chat_id=destination)\n    if on_delivered:\n\
-        \        on_delivered()\n    if not current:\n        print('::warning::Portfolio prices unavailable; baseline was\
-        \ not updated')\n        return\n    # Repeated runs on the same date retain the previous morning as the baseline.\n\
-        \    snapshots[now.date().isoformat()] = current\n    snapshots = {day: snapshots[day] for day in sorted(snapshots)[-200:]}\n\
-        \    temporary = STATE.with_suffix('.tmp')\n    temporary.write_text(json.dumps(snapshots, ensure_ascii=False), encoding='utf-8')\n\
-        \    temporary.replace(STATE)\n    journal_temporary = JOURNAL_FILE.with_suffix('.tmp')\n    journal_temporary.write_text(json.dumps(journal,\
-        \ ensure_ascii=False), encoding='utf-8')\n    journal_temporary.replace(JOURNAL_FILE)\nEOF\n\ncat << 'EOF' > modules/fund_news.py\n\
-        \"\"\"Direct, dated fund mentions. Editorial coverage is not a popularity ranking.\"\"\"\nimport asyncio\nimport re\n\
+        \    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:\n        maya_positions = await\
+        \ fetch_maya_portfolio_positions(\n            session, [fid for fid, _, _ in HOLDINGS], now.date())\n        missing\
+        \ = [fid for fid, _, _ in HOLDINGS\n                   if not (maya_positions.get(fid) or ([], {}))[1]]\n        #\
+        \ Avoid repeated Bizportal 403 requests when MAYA already supplied\n        # a fund-ID-matched, dated redemption\
+        \ price.\n        fallback_values = await asyncio.gather(*[\n            fetch_portfolio_position(session, fid, limiter,\
+        \ denied, now.date())\n            for fid in missing\n        ])\n        secondary = dict(zip(missing, fallback_values))\n\
+        \        values = [maya_positions.get(fid) or secondary.get(fid, ([], {}))\n                  for fid, _, _ in HOLDINGS]\n\
+        \        stock_values = await asyncio.gather(*[\n            fetch_stock_position(session, ticker, currency, now.date())\n\
+        \            for ticker, _, _, currency, _ in STOCK_HOLDINGS\n        ])\n    histories = {holding[0]: result[0] for\
+        \ holding, result in zip(HOLDINGS, values)}\n    quotes = {holding[0]: result[1] for holding, result in zip(HOLDINGS,\
+        \ values)}\n    histories.update({holding[0]: result[0] for holding, result in zip(STOCK_HOLDINGS, stock_values)})\n\
+        \    quotes.update({holding[0]: result[1] for holding, result in zip(STOCK_HOLDINGS, stock_values)})\n    from modules.portfolio_insights\
+        \ import collect_context\n    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:\n    \
+        \    try:\n            contexts = await collect_context(session, quotes, now)\n        except Exception as error:\n\
+        \            print(f'Portfolio context unavailable: {type(error).__name__}')\n            contexts = {}\n    presentation\
+        \ = {}\n    message, current, journal = build_report(\n        histories, snapshots, now, quotes, contexts, journal,\
+        \ presentation\n    )\n    from modules.portfolio_card import render_portfolio_card, portfolio_caption\n    from modules.telegram_sender\
+        \ import send_chart_photos\n    caption = portfolio_caption(presentation) if current else ''\n    supplement = ''\n\
+        \    if caption_builder:\n        caption, supplement = await caption_builder(caption)\n    if supplement:\n     \
+        \   message = message.removesuffix(BOT_NAME).rstrip() + '\\n\\n' + supplement + '\\n\\n' + BOT_NAME\n    if dry_run:\n\
+        \        print(message)\n        return\n    png = None\n    if current:\n        try:\n            png = render_portfolio_card(presentation)\n\
+        \        except Exception as error:\n            print(f'Portfolio image unavailable: {type(error).__name__}; using\
+        \ text')\n    if png is not None:\n        await send_chart_photos([(png, caption), *(extra_images or [])], title='\U0001F4BC\
+        \ МОЙ ПОРТФЕЛЬ',\n                                chat_id=destination, parse_mode='HTML')\n    else:\n        await\
+        \ send_to_telegram(message, chat_id=destination)\n    if on_delivered:\n        on_delivered()\n    if not current:\n\
+        \        print('::warning::Portfolio prices unavailable; baseline was not updated')\n        return\n    # Repeated\
+        \ runs on the same date retain the previous morning as the baseline.\n    snapshots[now.date().isoformat()] = current\n\
+        \    snapshots = {day: snapshots[day] for day in sorted(snapshots)[-200:]}\n    temporary = STATE.with_suffix('.tmp')\n\
+        \    temporary.write_text(json.dumps(snapshots, ensure_ascii=False), encoding='utf-8')\n    temporary.replace(STATE)\n\
+        \    journal_temporary = JOURNAL_FILE.with_suffix('.tmp')\n    journal_temporary.write_text(json.dumps(journal, ensure_ascii=False),\
+        \ encoding='utf-8')\n    journal_temporary.replace(JOURNAL_FILE)\nEOF\n\ncat << 'EOF' > modules/fund_news.py\n\"\"\
+        \"Direct, dated fund mentions. Editorial coverage is not a popularity ranking.\"\"\"\nimport asyncio\nimport re\n\
         import xml.etree.ElementTree as ET\nfrom datetime import datetime\nfrom email.utils import parsedate_to_datetime,\
         \ format_datetime\nfrom html import escape, unescape\nfrom urllib.parse import urlparse, urljoin\n\nimport aiohttp\n\
         \nfrom modules.market import _FundHTML, _clean_text, is_access_challenge\nfrom modules.news import shorten_title,\
@@ -2199,23 +2260,33 @@ jobs:
         \ != str(detail['ratesAsOf'])[:10]\n                or last_day.isoformat() != event['date']\n                or abs(last_price\
         \ - quote_price) > .011\n                or abs(last_price - event_price) > .011):\n            return []\n      \
         \  return [(d, p) for d, p in points if d >= six_month_start(today)]\n    except (KeyError, ValueError, TypeError):\n\
-        \        return []\n\n\nasync def build_mover_charts(selected, today):\n    if not selected:\n        return None\n\
-        \    async with aiohttp.ClientSession(headers=HEADERS, trust_env=True,\n                                    timeout=aiohttp.ClientTimeout(total=25))\
+        \        return []\n\n\nasync def build_mover_charts(selected, today, *, pattern_only=False):\n    if not selected:\n\
+        \        return None\n    from datetime import timedelta\n    from modules.charts import recovery_pattern_rank\n \
+        \   async with aiohttp.ClientSession(headers=HEADERS, trust_env=True,\n                                    timeout=aiohttp.ClientTimeout(total=25))\
         \ as session:\n        api = PublicFundSources(session, {}, today)\n        async def fetch(item):\n            event\
-        \ = item[1]\n            fid = event['fund_id']\n            try:\n                body = await api.text('MAYA', f'{MAYA}/mutual/{fid}/history/file',\
-        \ {\n                    'period': 4, 'fromDate': six_month_start(today).isoformat(),\n                    'toDate':\
-        \ today.isoformat(), 'pageSize': 200, 'pageNumber': 1})\n                history = parse_maya_history(body, fid, today)\
-        \ if body else []\n                if not history:\n                    return None\n                raw = await api.text('MAYA',\
-        \ f'{MAYA}/mutual/{fid}')\n                points = verified_chart(history, json.loads(raw), event, today)\n     \
-        \           if len(points) < 2:\n                    print(f'::warning::Mover chart {fid}: history and published NAV\
-        \ not aligned')\n                    return None\n                return event, points\n            except (ValueError,\
-        \ TypeError, KeyError, csv.Error):\n                return None\n        rows = [r for r in await asyncio.gather(*(fetch(item)\
-        \ for item in selected[:3])) if r]\n    if not rows:\n        print('::warning::Monthly mover charts unavailable;\
-        \ retaining verified text report')\n        return None\n    return render_mover_charts(rows, today)\n\n\ndef render_mover_charts(rows,\
-        \ today):\n    import matplotlib\n    matplotlib.use('Agg')\n    import matplotlib.pyplot as plt\n    from matplotlib.patches\
-        \ import FancyBboxPatch\n\n    count = len(rows)\n    start = six_month_start(today)\n    # Fixed row height keeps\
-        \ one or two available charts readable as well.\n    with plt.rc_context({'font.family': 'DejaVu Sans', 'font.size':\
-        \ 11,\n                         'text.color': '#e8edf5', 'xtick.color': '#8398b1',\n                         'ytick.color':\
+        \ = item[1]\n            fid = event['fund_id']\n            try:\n                start = (today - timedelta(days=420))\
+        \ if pattern_only else six_month_start(today)\n                all_history = {}\n                for page in range(1,\
+        \ 4 if pattern_only else 2):\n                    body = await api.text('MAYA', f'{MAYA}/mutual/{fid}/history/file',\
+        \ {\n                        'period': 4, 'fromDate': start.isoformat(),\n                        'toDate': today.isoformat(),\n\
+        \                        'pageSize': 200, 'pageNumber': page})\n                    batch = parse_maya_history(body,\
+        \ fid, today) if body else []\n                    if not batch:\n                        break\n                \
+        \    for item in batch:\n                        if (item['date'] in all_history\n                               \
+        \ and all_history[item['date']] != item['price']):\n                            return None\n                    \
+        \    all_history[item['date']] = item['price']\n                    if len(batch) < 200:\n                       \
+        \ break\n                history = [{'date': day, 'price': price}\n                           for day, price in sorted(all_history.items())]\n\
+        \                if not history:\n                    return None\n                if pattern_only and recovery_pattern_rank(history)\
+        \ is None:\n                    print(f'Focus excluded {fid}: no verified growth/pullback/recovery pattern')\n   \
+        \                 return None\n                raw = await api.text('MAYA', f'{MAYA}/mutual/{fid}')\n            \
+        \    points = verified_chart(history, json.loads(raw), event, today)\n                if len(points) < 2:\n      \
+        \              print(f'::warning::Mover chart {fid}: history and published NAV not aligned')\n                   \
+        \ return None\n                return event, points\n            except (ValueError, TypeError, KeyError, csv.Error):\n\
+        \                return None\n        rows = [r for r in await asyncio.gather(*(fetch(item) for item in selected[:3]))\
+        \ if r]\n    if not rows:\n        print('::warning::Monthly mover charts unavailable; retaining verified text report')\n\
+        \        return None\n    return render_mover_charts(rows, today)\n\n\ndef render_mover_charts(rows, today):\n   \
+        \ import matplotlib\n    matplotlib.use('Agg')\n    import matplotlib.pyplot as plt\n    from matplotlib.patches import\
+        \ FancyBboxPatch\n\n    count = len(rows)\n    start = six_month_start(today)\n    # Fixed row height keeps one or\
+        \ two available charts readable as well.\n    with plt.rc_context({'font.family': 'DejaVu Sans', 'font.size': 11,\n\
+        \                         'text.color': '#e8edf5', 'xtick.color': '#8398b1',\n                         'ytick.color':\
         \ '#8398b1'}):\n        fig = plt.figure(figsize=(9, 1.9 + 3.35 * count), dpi=180, facecolor='#09121f')\n        try:\n\
         \            fig.text(.055, .965, 'MARKET RADAR AI · FUNDS IN FOCUS', fontsize=21, weight='bold')\n            fig.text(.055,\
         \ .932, f'6 months / {start:%d.%m.%Y} — {today:%d.%m.%Y}',\n                     fontsize=11, color='#9fb1c8')\n \
@@ -2643,10 +2714,10 @@ jobs:
         \    prepared, included = None, []\n    extra_images = []\n\n    async def caption_builder(default):\n        nonlocal\
         \ prepared, included\n        prepared = await task\n        caption, supplement, included = combined_caption(prepared,\
         \ default)\n        try:\n            async with asyncio.timeout(70):\n                chart = await build_mover_charts(included,\
-        \ datetime.now(TZ).date())\n            if chart:\n                extra_images.append((chart, ''))\n        except\
-        \ Exception as error:\n            print(f'::warning::Monthly chart unavailable: {type(error).__name__}; keeping report')\n\
-        \        return caption, supplement\n\n    def delivered():\n        try:\n            commit_movers(prepared, included)\n\
-        \        except Exception as error:\n            print(f'::warning::Discovery journal save failed: {type(error).__name__}')\n\
+        \ datetime.now(TZ).date(), pattern_only=True)\n            if chart:\n                extra_images.append((chart,\
+        \ ''))\n        except Exception as error:\n            print(f'::warning::Monthly chart unavailable: {type(error).__name__};\
+        \ keeping report')\n        return caption, supplement\n\n    def delivered():\n        try:\n            commit_movers(prepared,\
+        \ included)\n        except Exception as error:\n            print(f'::warning::Discovery journal save failed: {type(error).__name__}')\n\
         \n    try:\n        await run_portfolio(caption_builder=caption_builder, on_delivered=delivered,\n               \
         \             extra_images=extra_images)\n    finally:\n        if not task.done():\n            task.cancel()\n \
         \       await asyncio.gather(task, return_exceptions=True)\nEOF\n\ncat << 'EOF' > tests/test_movers.py\nimport copy\n\
@@ -2835,41 +2906,45 @@ jobs:
         \        text(52, 88, f'{money(data[\"total\"])} ₪', 49, INK, 'bold')\n        total_items = len(data.get('rows',\
         \ [])) or 1\n        portfolio_label = '7 фондов + 2 акции' if total_items == 9 else f'{total_items} позиций'\n  \
         \      if data['valued'] < total_items:\n            text(54, 164, f'Частичная стоимость · {data[\"valued\"]}/{total_items}\
-        \ позиций', 16, AMBER)\n        else:\n            text(54, 164, f'Текущая стоимость · {portfolio_label}', 16, MUTED)\n\
-        \        panel(52, 209, 1096, 107)\n        text(76, 227, 'С ПОКУПКИ' + ('' if data['cost_count'] == total_items else\
-        \ f' · {data[\"cost_count\"]}/{total_items}'), 13, MUTED)\n        if data['pnl_pct'] is not None:\n            text(76,\
-        \ 256, f'{money(data[\"pnl\"], True)} ₪  /  {money(data[\"pnl_pct\"], True)}%',\n                 23, result_color(data['pnl']),\
-        \ 'bold')\n        text(1122, 227, 'ВЛОЖЕНО' + ('' if data['cost_count'] == 6 else ' · ЧАСТИЧНО'), 13, MUTED, ha='right')\n\
-        \        text(1122, 256, f'{money(data[\"cost\"])} ₪', 23, INK, ha='right')\n\n        for i, row in enumerate(data['rows']):\n\
-        \            x, y = 52 + (i % 2) * 560, card_top + (i // 2) * (card_h + card_gap)\n            panel(x, y, 536, 326)\n\
-        \            text(x + 22, y + 20, row['name'], 21, INK, 'bold')\n            text(x + 22, y + 54, row['id'], 13, MUTED)\n\
-        \            if row['value'] is None:\n                text(x + 22, y + 105, 'Цена недоступна', 24, AMBER)\n     \
-        \           text(x + 22, y + 150, 'В итог не включён', 16, MUTED)\n                continue\n            text(x +\
-        \ 22, y + 91, f'{money(row[\"value\"])} ₪', 28, INK, 'bold')\n            unit = 'акций' if row.get('asset_type')\
-        \ == 'stock' else 'паёв'\n            price_unit = '₪' if row.get('asset_type') == 'stock' else 'аг.'\n          \
-        \  text(x + 22, y + 135, f'{row[\"quantity\"]} {unit} × {money(row[\"price\"])} {price_unit}', 15, MUTED)\n      \
-        \      if 'pnl' in row:\n                text(x + 22, y + 169, 'С покупки', 14, MUTED)\n                text(x + 510,\
-        \ y + 167, f'{money(row[\"pnl\"], True)} ₪  ({money(row[\"pnl_pct\"], True)}%)',\n                     17, result_color(row['pnl']),\
-        \ ha='right')\n            else:\n                text(x + 22, y + 169, 'С покупки: нужна база приобретения', 15,\
-        \ AMBER)\n            movement = row.get('movement')\n            if movement:\n                start, end = (date.fromisoformat(movement[k]).strftime('%d.%m')\
-        \ for k in ('start', 'end'))\n                text(x + 22, y + 202, f'{start} → {end}', 13, MUTED)\n             \
-        \   text(x + 510, y + 201,\n                     f'{money(movement[\"delta\"], True)} ₪  ({money(movement[\"delta\"\
-        ] / movement[\"base\"] * 100, True)}%)',\n                     17, result_color(movement['delta']), ha='right')\n\
-        \            else:\n                label = date.fromisoformat(row['date']).strftime('%d.%m') if row.get('date') else\
-        \ 'дата не указана'\n                text(x + 22, y + 201, f'Цена: {label} · день не подтверждён', 14, AMBER)\n  \
-        \      # Dates stay visible per publication; stale returns are never today's returns.\n        y = footer_top\n  \
-        \      notes = [note.removeprefix('⚠️ ') for note in data['notes'] if note.startswith('⚠️')]\n        if notes:\n\
-        \            panel(52, y, 1096, 62, '#263047')\n            text(76, y + 18, notes[0], 17, AMBER)\n            y +=\
-        \ 88\n        text(52, height - 52, 'BIZPORTAL / FUNDER / YAHOO', 12, MUTED, 'bold')\n        text(1148, height -\
-        \ 52, BOT_NAME, 13, MUTED, ha='right')\n        stream = BytesIO()\n        fig.savefig(stream, format='png', facecolor=BG,\
-        \ dpi=130)\n        return stream.getvalue()\n    finally:\n        plt.close(fig)\n\n\ndef portfolio_caption(data):\n\
-        \    from modules.portfolio import signed_result\n    total_items = len(data.get('rows', [])) or 1\n    lines = [data['now'].strftime('%d.%m\
-        \ · %H:%M · Израиль'),\n             f'<b>{money(data[\"total\"])} ₪</b>' + ('' if data['valued'] == total_items else\
-        \ f' · {data[\"valued\"]}/{total_items} позиций')]\n    if data['pnl_pct'] is not None:\n        lines.append('С покупки:\
-        \ ' + signed_result(data['pnl'], data['cost'])\n                     + ('' if data['cost_count'] == total_items else\
-        \ f' · {data[\"cost_count\"]}/{total_items}'))\n    if data['daily']:\n        day = data['daily']\n        lines.append(f'День\
-        \ {date.fromisoformat(day[\"start\"]):%d.%m}→{date.fromisoformat(day[\"end\"]):%d.%m}: '\n                     + signed_result(day['delta'],\
-        \ day['base']))\n    lines.extend(note for note in data['notes'] if note.startswith(('⚠️', '\U0001F504')))\n    lines.append('Курсы:\
+        \ позиций', 16, AMBER)\n        else:\n            text(54, 164, f'Оценка по опубликованным ценам · {portfolio_label}',\
+        \ 16, MUTED)\n        panel(52, 209, 1096, 107)\n        text(76, 227, 'С ПОКУПКИ' + ('' if data['cost_count'] ==\
+        \ total_items else f' · {data[\"cost_count\"]}/{total_items}'), 13, MUTED)\n        if data['pnl_pct'] is not None:\n\
+        \            text(76, 256, f'{money(data[\"pnl\"], True)} ₪  /  {money(data[\"pnl_pct\"], True)}%',\n            \
+        \     23, result_color(data['pnl']), 'bold')\n        text(1122, 227, 'ВЛОЖЕНО' + ('' if data['cost_count'] == 6 else\
+        \ ' · ЧАСТИЧНО'), 13, MUTED, ha='right')\n        text(1122, 256, f'{money(data[\"cost\"])} ₪', 23, INK, ha='right')\n\
+        \n        for i, row in enumerate(data['rows']):\n            x, y = 52 + (i % 2) * 560, card_top + (i // 2) * (card_h\
+        \ + card_gap)\n            panel(x, y, 536, 326)\n            text(x + 22, y + 20, row['name'], 21, INK, 'bold')\n\
+        \            text(x + 22, y + 54, row['id'], 13, MUTED)\n            if row['value'] is None:\n                text(x\
+        \ + 22, y + 105, 'Цена недоступна', 24, AMBER)\n                if row.get('bank_reference') is not None:\n      \
+        \              text(x + 22, y + 154, 'Снимок банка: ' +\n                         money(row['bank_reference']) + '\
+        \ ₪', 17, MUTED)\n                    text(x + 22, y + 194, 'Не текущая цена · не включено в итог', 13, AMBER)\n \
+        \               else:\n                    text(x + 22, y + 150, 'В итог не включён', 16, MUTED)\n               \
+        \ continue\n            text(x + 22, y + 91, f'{money(row[\"value\"])} ₪', 28, INK, 'bold')\n            unit = 'акций'\
+        \ if row.get('asset_type') == 'stock' else 'паёв'\n            price_unit = '₪' if row.get('asset_type') == 'stock'\
+        \ else 'аг.'\n            text(x + 22, y + 135, f'{row[\"quantity\"]} {unit} × {money(row[\"price\"])} {price_unit}',\
+        \ 15, MUTED)\n            if 'pnl' in row:\n                text(x + 22, y + 169, 'С покупки', 14, MUTED)\n      \
+        \          text(x + 510, y + 167, f'{money(row[\"pnl\"], True)} ₪  ({money(row[\"pnl_pct\"], True)}%)',\n        \
+        \             17, result_color(row['pnl']), ha='right')\n            else:\n                text(x + 22, y + 169,\
+        \ 'С покупки: нужна база приобретения', 15, AMBER)\n            movement = row.get('movement')\n            if movement:\n\
+        \                start, end = (date.fromisoformat(movement[k]).strftime('%d.%m') for k in ('start', 'end'))\n    \
+        \            text(x + 22, y + 202, f'{start} → {end}', 13, MUTED)\n                text(x + 510, y + 201,\n      \
+        \               f'{money(movement[\"delta\"], True)} ₪  ({money(movement[\"delta\"] / movement[\"base\"] * 100, True)}%)',\n\
+        \                     17, result_color(movement['delta']), ha='right')\n            else:\n                label =\
+        \ date.fromisoformat(row['date']).strftime('%d.%m') if row.get('date') else 'дата не указана'\n                text(x\
+        \ + 22, y + 201, f'Цена: {label} · день не подтверждён', 14, AMBER)\n        # Dates stay visible per publication;\
+        \ stale returns are never today's returns.\n        y = footer_top\n        notes = [note.removeprefix('⚠️ ') for\
+        \ note in data['notes'] if note.startswith('⚠️')]\n        if notes:\n            panel(52, y, 1096, 62, '#263047')\n\
+        \            text(76, y + 18, notes[0], 17, AMBER)\n            y += 88\n        text(52, height - 52, 'MAYA / BIZPORTAL\
+        \ / FUNDER / YAHOO', 12, MUTED, 'bold')\n        text(1148, height - 52, BOT_NAME, 13, MUTED, ha='right')\n      \
+        \  stream = BytesIO()\n        fig.savefig(stream, format='png', facecolor=BG, dpi=130)\n        return stream.getvalue()\n\
+        \    finally:\n        plt.close(fig)\n\n\ndef portfolio_caption(data):\n    from modules.portfolio import signed_result\n\
+        \    total_items = len(data.get('rows', [])) or 1\n    lines = [data['now'].strftime('%d.%m · %H:%M · Израиль'),\n\
+        \             f'<b>{money(data[\"total\"])} ₪</b>' + ('' if data['valued'] == total_items else f' · {data[\"valued\"\
+        ]}/{total_items} позиций')]\n    if data['pnl_pct'] is not None:\n        lines.append('С покупки: ' + signed_result(data['pnl'],\
+        \ data['cost'])\n                     + ('' if data['cost_count'] == total_items else f' · {data[\"cost_count\"]}/{total_items}'))\n\
+        \    if data['daily']:\n        day = data['daily']\n        lines.append(f'День {date.fromisoformat(day[\"start\"\
+        ]):%d.%m}→{date.fromisoformat(day[\"end\"]):%d.%m}: '\n                     + signed_result(day['delta'], day['base']))\n\
+        \    lines.extend(note for note in data['notes'] if note.startswith(('⚠️', '\U0001F504')))\n    lines.append('Курсы:\
         \ ' + ' · '.join(f'<a href=\"https://www.funder.co.il/fund/{r[\"id\"]}\">{r[\"id\"]}</a>'\n                      \
         \               for r in data['rows']))\n    if any(r.get('source_conflict') for r in data['rows']):\n        lines.append('Источники\
         \ расходятся; сигналы по этим позициям отложены.')\n    lines.append(BOT_NAME)\n    return '\\n'.join(lines)\nEOF\n\
@@ -3226,7 +3301,30 @@ jobs:
         \    def test_one_day_bounce(self):\n        hist = synthetic()\n        for p in hist[-12:-1]:\n            p[\"\
         price\"] = hist[-12][\"price\"]\n        self.assertIsNone(recovery_pattern_rank(hist))\n    def test_already_at_high(self):\n\
         \        hist = synthetic()\n        for i,p in enumerate(hist[-25:]):\n            p[\"price\"] = 145 * (0.89 + i\
-        \ * .11/24)\n        self.assertIsNone(recovery_pattern_rank(hist))\nEOF\n"
+        \ * .11/24)\n        self.assertIsNone(recovery_pattern_rank(hist))\nEOF\n\ncat << 'EOF' > tests/test_portfolio_maya_fallback.py\n\
+        \nimport unittest\nfrom datetime import date, datetime\nfrom decimal import Decimal\nfrom zoneinfo import ZoneInfo\n\
+        from unittest.mock import patch\nfrom modules.portfolio import (\n    BANK_REFERENCE_ILS, BANK_REFERENCE_DIVIDEND_ILS,\n\
+        \    fetch_maya_portfolio_positions, build_report, HOLDINGS,\n)\nfrom modules.mover_charts import verified_chart\n\
+        \nclass FakeResponse:\n    def __init__(self, status, body):\n        self.status, self.body = status, body\n    async\
+        \ def __aenter__(self): return self\n    async def __aexit__(self, *args): return False\n    async def text(self,\
+        \ **kwargs): return self.body\n\nclass FakeSession:\n    def __init__(self, listing):\n        self.listing = listing\n\
+        \    def post(self, url, **kwargs):\n        if url.endswith('/mutual/file'):\n            return FakeResponse(200,\
+        \ self.listing)\n        return FakeResponse(500, '')\n\nclass PortfolioMayaTests(unittest.IsolatedAsyncioTestCase):\n\
+        \    async def test_dated_maya_catalog_values_holdings_when_history_offline(self):\n        body = (\"מס' קרן,שם הקרן,מחיר\
+        \ פדיון,תאריך נכונות,שינוי יומי %\\n\"\n                \"5103692,Meitav,983.09,2026-12-08,1.00\\n\"\n           \
+        \     \"5132014,Ayalon,127.54,2026-12-08,-1.00\\n\")\n        result = await fetch_maya_portfolio_positions(\n   \
+        \         FakeSession(body), ['5103692', '5132014'], date(2026, 12, 9))\n        self.assertEqual(len(result), 2)\n\
+        \        self.assertEqual(result['5103692'][1]['date'], '2026-12-08')\n        self.assertEqual(result['5103692'][1]['price'],\
+        \ '983.09')\n        self.assertEqual(result['5132014'][0], [])\n\n    async def test_older_than_14_days_is_never_live(self):\n\
+        \        body = (\"מס' קרן,שם הקרן,מחיר פדיון,תאריך נכונות,שינוי יומי %\\n\"\n                \"5103692,Meitav,983.09,2026-11-01,1.00\\\
+        n\")\n        result = await fetch_maya_portfolio_positions(\n            FakeSession(body), ['5103692'], date(2026,\
+        \ 12, 9))\n        self.assertEqual(result['5103692'][1], {})\n\nclass BankReferenceTests(unittest.TestCase):\n  \
+        \  def test_reference_is_not_live_quote(self):\n        self.assertEqual(len(BANK_REFERENCE_ILS), 7)\n        self.assertEqual(BANK_REFERENCE_DIVIDEND_ILS,\
+        \ Decimal('8.17'))\n        self.assertEqual(sum(map(Decimal, BANK_REFERENCE_ILS.values())),\n                   \
+        \      Decimal('13599.04'))\n\n    def test_report_excludes_reference_from_live_total(self):\n        report = {}\n\
+        \        now = datetime(2026, 12, 9, 10, 51, tzinfo=ZoneInfo('Asia/Jerusalem'))\n        text, snapshot, _ = build_report({},\
+        \ {}, now, {}, {}, {'signals': []}, report)\n        self.assertEqual(snapshot, {})\n        self.assertIn('Стоимость\
+        \ не рассчитана', text)\n\nEOF\n"
     - name: Install Python Dependencies
       run: 'set -euo pipefail
 
